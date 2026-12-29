@@ -31,6 +31,6 @@ gradle :app:assembleRelease --offline || gradle :app:assembleRelease
 APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
 "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
 mkdir -p /opt/cursor/artifacts
-cp "$APK" /opt/cursor/artifacts/RakeGauge-2.0.0-release.apk
+cp "$APK" /opt/cursor/artifacts/RakeGauge-3.0.0-release.apk
 echo "APK $APK"
-echo "ARTIFACT /opt/cursor/artifacts/RakeGauge-2.0.0-release.apk"
+echo "ARTIFACT /opt/cursor/artifacts/RakeGauge-3.0.0-release.apk"

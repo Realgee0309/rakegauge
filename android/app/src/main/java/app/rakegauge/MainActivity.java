@@ -31,6 +31,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     private int recentCount = 0;
     private volatile float motionRms = 0f;
     private volatile boolean locked = false;
+    private String ghostPath = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -112,7 +113,29 @@ public class MainActivity extends Activity implements SensorEventListener {
     public class Bridge {
         @JavascriptInterface
         public void requestCapture() {
-            runOnUiThread(() -> startActivityForResult(new Intent(MainActivity.this, CaptureActivity.class), REQ_CAPTURE));
+            runOnUiThread(() -> {
+                Intent intent = new Intent(MainActivity.this, CaptureActivity.class);
+                if (ghostPath != null) intent.putExtra("ghost", ghostPath);
+                startActivityForResult(intent, REQ_CAPTURE);
+            });
+        }
+
+        @JavascriptInterface
+        public void setGhost(String base64) {
+            try {
+                File out = new File(getCacheDir(), "rakegauge-ghost.jpg");
+                try (FileOutputStream stream = new FileOutputStream(out)) {
+                    stream.write(Base64.decode(base64, Base64.DEFAULT));
+                }
+                ghostPath = out.getAbsolutePath();
+            } catch (Exception ignored) {
+                ghostPath = null;
+            }
+        }
+
+        @JavascriptInterface
+        public void clearGhost() {
+            ghostPath = null;
         }
 
         @JavascriptInterface

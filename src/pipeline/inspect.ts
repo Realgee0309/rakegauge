@@ -48,8 +48,18 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
     throw new Error("At least three images from different light directions are required.");
   }
   const maxSide = options.maxSide ?? 320;
-  const equalized = equalizeFrames(images);
-  const didEqualize = equalized.some((img, index) => img.data[0] !== images[index].data[0] || brightnessChanged(img, images[index]));
+  // Provided directions and a marked sphere already describe the lamps.
+  // Equalizing those frames by a bright percentile rescales one lamp against
+  // another. On the DiLiGenT ball that raised mean normal error from about
+  // 3 degrees to about 45 degrees. Clock, uncalibrated, and near-lamp captures
+  // still equalize when one shot is clearly brighter.
+  const calibratedLights = Boolean(
+    options.sphere || (options.lights && options.lights.length === images.length),
+  );
+  const equalized = calibratedLights
+    ? images.map((img) => ({ width: img.width, height: img.height, data: new Float32Array(img.data) }))
+    : equalizeFrames(images);
+  const didEqualize = !calibratedLights && equalized.some((img, index) => brightnessChanged(img, images[index]));
   const prepared = equalized.map((img) => downscale(img, maxSide));
   const roi = options.roi ? scaleRoi(options.roi, images[0], prepared[0]) : null;
   const cropped = roi
@@ -67,9 +77,24 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
   for (let i = 1; i < cropped.length; i++) {
     const gray = rgbToGray(cropped[i]);
     const rigid = estimateRigid(refGray, gray);
-    alignedRgb.push(warpRgb(cropped[i], rigid.dx, rigid.dy, rigid.angleDeg));
-    alignedGray.push(rgbToGray(alignedRgb[i]));
-    alignment.push({ index: i, dx: rigid.dx, dy: rigid.dy, angleDeg: rigid.angleDeg, score: rigid.score });
+    const shift = Math.hypot(rigid.dx, rigid.dy);
+    // A braced camera does not need a sub-pixel warp, and a weak correlation
+    // from a different lamp direction is not evidence that the part moved.
+    const apply = rigid.score >= 0.18 && (shift >= 0.35 || Math.abs(rigid.angleDeg) >= 0.2);
+    if (apply) {
+      alignedRgb.push(warpRgb(cropped[i], rigid.dx, rigid.dy, rigid.angleDeg));
+      alignedGray.push(rgbToGray(alignedRgb[i]));
+    } else {
+      alignedRgb.push(cropped[i]);
+      alignedGray.push(gray);
+    }
+    alignment.push({
+      index: i,
+      dx: apply ? rigid.dx : 0,
+      dy: apply ? rigid.dy : 0,
+      angleDeg: apply ? rigid.angleDeg : 0,
+      score: rigid.score,
+    });
   }
 
   const sphere = options.sphere && roi
@@ -394,7 +419,9 @@ function brightPercentile(img: RgbImage): number {
     sample.push(0.2126 * img.data[p] + 0.7152 * img.data[p + 1] + 0.0722 * img.data[p + 2]);
   }
   sample.sort((a, b) => a - b);
-  return sample[Math.floor(sample.length * 0.95)] ?? 0;
+  // The 98th percentile follows the lit subject. The 95th percentile on a small
+  // object can sit on a moving highlight and must not be treated as lamp power.
+  return sample[Math.floor(sample.length * 0.98)] ?? 0;
 }
 
 function downscale(img: RgbImage, maxSide: number): RgbImage {

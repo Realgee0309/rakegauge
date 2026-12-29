@@ -1,7 +1,7 @@
 import { linearToSrgb } from "../pipeline/image";
 import type { Defect, InspectionMaps } from "../pipeline/types";
 
-export type MapMode = "photo" | "albedo" | "normals" | "height" | "curvature" | "residual" | "defects" | "relight" | "holdout";
+export type MapMode = "photo" | "albedo" | "normals" | "height" | "curvature" | "residual" | "defects" | "relight" | "holdout" | "confidence";
 
 export function paintMap(
   canvas: HTMLCanvasElement,
@@ -55,6 +55,11 @@ export function paintMap(
       r = Math.round(40 + t * 190);
       g = Math.round(46 + (1 - t) * 40);
       b = Math.round(48 + (1 - t) * 30);
+    } else if (mode === "confidence") {
+      const t = clamp01(maps.confidence[i]);
+      r = Math.round(48 + (1 - t) * 160);
+      g = Math.round(42 + t * 150);
+      b = Math.round(40 + t * 70);
     } else {
       const ndotl = Math.max(0, maps.nx[i] * light[0] + maps.ny[i] * light[1] + maps.nz[i] * light[2]);
       const shade = Math.min(1, maps.albedo[i] * (0.08 + 0.92 * ndotl));

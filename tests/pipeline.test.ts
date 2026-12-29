@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { estimateRigid, estimateShift } from "../src/pipeline/align";
 import { shiftRgb, rgbToGray, warpRgb } from "../src/pipeline/image";
 import { inspectSet, meanAngularError } from "../src/pipeline/inspect";
+import { scoreFrame } from "../src/pipeline/live";
 import { angularErrorDeg, lightFromSphere } from "../src/pipeline/lights";
 import {
   defaultLights,
@@ -122,5 +123,52 @@ describe("photometric stereo", () => {
     const after = inspectSet(renderLambertian(makeAfterPlate(128), lights, { seed: 8 }).images, { lights, maxSide: 128 });
     const tracked = trackDefects(before.defects, after.defects);
     expect(tracked.some((row) => row.status === "new" || row.status === "worsened")).toBe(true);
+  });
+
+  it("keeps calibrated normals when one lamp frame is brighter", () => {
+    const model = makeSmoothPlate(72);
+    const lights = defaultLights(8, 48);
+    const rendered = renderLambertian(model, lights, { noise: 0.001, seed: 11 });
+    const images = rendered.images.map((img, index) => {
+      const gain = index === 2 ? 1.8 : 1;
+      const data = new Float32Array(img.data.length);
+      for (let i = 0; i < data.length; i++) data[i] = Math.min(1.2, img.data[i] * gain);
+      return { width: img.width, height: img.height, data };
+    });
+    const result = inspectSet(images, { lights, maxSide: 72 });
+    const err = meanAngularError(result.maps.nx, result.maps.ny, result.maps.nz, rendered.truthNormals, 6, 72, 72);
+    expect(err).toBeLessThan(6);
+    expect(result.notes.some((note) => note.includes("bright percentile"))).toBe(false);
+  });
+
+  it("flags a dark frame and a drifted frame before capture", () => {
+    const model = makeDefectPlate(64);
+    const rendered = renderLambertian(model, defaultLights(4, 50), { seed: 3 });
+    const good = rendered.images[0];
+    const gray = new Float32Array(good.width * good.height);
+    for (let i = 0; i < gray.length; i++) {
+      gray[i] = 0.2126 * good.data[i * 3] + 0.7152 * good.data[i * 3 + 1] + 0.0722 * good.data[i * 3 + 2];
+    }
+    const dark = new Float32Array(gray.length);
+    const drifted = new Float32Array(gray.length);
+    for (let i = 0; i < gray.length; i++) {
+      dark[i] = gray[i] * 0.05;
+      drifted[i] = gray[(i + 17) % gray.length];
+    }
+    const reference = { width: good.width, height: good.height, data: gray };
+    expect(scoreFrame(reference, null).ready).toBe(true);
+    expect(scoreFrame({ width: good.width, height: good.height, data: dark }, reference).notes.some((note) => note.includes("dark"))).toBe(true);
+    expect(scoreFrame({ width: good.width, height: good.height, data: drifted }, reference).notes.some((note) => note.includes("moved"))).toBe(true);
+  });
+
+  it("does not warp a braced frame when the estimated correction is tiny", () => {
+    const model = makeDefectPlate(72);
+    const lights = defaultLights(6, 50);
+    const rendered = renderLambertian(model, lights, { noise: 0.001, seed: 5 });
+    const result = inspectSet(rendered.images, { lights, maxSide: 72 });
+    for (const row of result.alignment) {
+      expect(Math.hypot(row.dx, row.dy)).toBeLessThan(0.35);
+      expect(Math.abs(row.angleDeg ?? 0)).toBeLessThan(0.2);
+    }
   });
 });

@@ -35,14 +35,17 @@ Classic photometric stereo is not valid if the phone and its own torch move toge
 
 You can also upload a set and assign the lamp clock position for each frame.
 
+Before a frame is kept, the capture screen scores brightness, sharpness, clipping, and drift from the first frame. A weak frame is refused unless you allow it. The Android camera screen shows the same checks on the live preview and draws the first frame as a faint overlay.
+
 A matte white ball, or a shiny ball, can be marked in the frame. The ball is used only to estimate light direction. It is then filled so its height does not dominate the part.
 
 ## What the instrument computes
 
 - Alignment of small rotations and translations between frames
 - sRGB linearization, then robust photometric stereo with shadow, glare, and moderate-highlight rejection
-- Frame brightness equalization when one lamp shot is clearly brighter
-- Normal, albedo, height, curvature, local residual, and hold-out residual maps
+- Frame brightness equalization when one lamp shot is clearly brighter, using the 98th percentile so a moving highlight is less likely to be treated as lamp power. Sets with provided light directions, or a marked sphere, are not equalized.
+- Normal, albedo, height, curvature, local residual, hold-out residual, and confidence maps
+- A two-click residual profile, defect-area percentage, light-direction plot, per-frame alignment table, and PNG export of the current map
 - Defect segmentation and measurement of length, half-depth width, and relative depth
 - A noise floor estimated from the residual, so speckles are less likely to become defects
 - Pass or fail against editable tolerances
@@ -82,22 +85,44 @@ All built-in sets are physically rendered synthetic captures. They are labeled a
 - Added sensor noise still leaves the labeled defects detectable without a flood of extra marks
 - Matte-sphere light directions are recovered within 12 degrees
 - Reference comparison and before/after tracking report new or worsened damage
+- Provided light directions keep normals within 6 degrees when one lamp frame is brighter, and those frames are not equalized
+- A dark frame and a drifted frame are refused by the capture score
+- A braced synthetic set is not warped when the estimated correction is tiny
 - The built-in anodized-plate sample is processed by the same pipeline and the labeled defects are found
 
 ## Real-data check
 
-The pipeline was run on the Queau, Durix, and co. statuette set from [yqueau/near_ps](https://github.com/yqueau/near_ps). The repository is GPL-3.0. The set has eight real LED photographs, a mask, calibrated lamp positions, and a laser scan in `Statuette_GT/ground_truth.ply`. The images were not committed here.
+The earlier 32.7 degree mean normal error on the Queau statuette was an evaluation failure, not a measured surface error. The laser scan is stored in the scanner frame, not the camera frame. The old comparison guessed a 680 mm working distance, reconstructed at 280 px, estimated unsigned PCA normals on the scan, and used a similarity alignment. Matches closer than 3 scan units had a worse mean error, 35.7 degrees, than the full set. A later registration of the scan to the published near-light reconstruction still left a median depth error of 11.8 mm and a best signed normal disagreement of 45 degrees. The scan is therefore not used here as a normal reference.
 
-The raw 16-bit frames were ambient-subtracted and treated as linear. The working reconstruction was 280 by 187 px. A working distance of 680 mm gave the lowest photometric hold-out residual among the distances tried. That distance was chosen from the photos, not from the scan. The scan is not pre-registered to the camera.
+The same eight photographs were compared with the published near-light solver from [yqueau/near_ps](https://github.com/yqueau/near_ps), run locally in Octave. That repository is GPL-3.0. The images were not committed here. Frames were decoded from the 16-bit RAW files, ambient-subtracted, and reconstructed at 650 by 433 px. Near-lamp mode used the published lamp positions and a 500 mm working distance. Mean angular difference from the reference normals, after flipping the reference Z axis into the camera-facing convention:
 
-Measured on that run, near-lamp mode:
+- Current near-lamp reconstruction: 25.1 degrees mean, 21.3 median. Hold-out residual 0.069.
+- Directional lights aimed at the mask center: 36.0 degrees mean, 32.1 median. Hold-out residual 0.091.
 
-- Photometric hold-out residual: 0.070. This is a fit of the recovered normals to the photos, not a depth error.
-- After similarity alignment to the laser scan, nearest-point RMS: 8.36 scan units, 2.7 percent of the scan bounding-box diagonal of 311 scan units.
-- Median nearest-point distance: 4.44 scan units.
-- Mean normal error against PCA normals of the scan: 32.7 degrees. Median: 29.3 degrees. On matches closer than 3 scan units, mean normal error was 35.7 degrees.
+The older 32.7 degree figure and this 25.1 degree figure are not a before-and-after pair. The first compared the reconstruction with an unregistered scan. The second compares it with the published near-light solver.
 
-These numbers describe one real object at one working resolution. They are not a general accuracy specification. Directional lights aimed at the same estimated object center had a hold-out residual of 0.073.
+A plain least-squares solve on the same frames was 23.4 degrees from the reference. Dividing by the published lamp intensities, or by inverse-square falloff, did not improve that simpler solve. Those radiometric corrections are not applied. The remaining gap to the reference solver is mostly the missing joint depth-and-normal solve. Hold-out residual is a fit to the photos, not a depth error.
+
+DiLiGenT was used as a second calibrated set. The dataset notice says all rights reserved, so the images were used locally and not committed. Eight lights were taken at indices 0, 12, ... 84, after dividing by the published intensities. A plain least-squares baseline on those lights has dataset mean 16.67 degrees. RakeGauge before this revision: 21.71 degrees. After this revision: 15.97 degrees.
+
+| Object | Before | After | Least squares |
+| --- | ---: | ---: | ---: |
+| ball | 44.72 | 3.03 | 3.79 |
+| bear | 6.70 | 10.37 | 8.99 |
+| buddha | 13.20 | 13.12 | 15.94 |
+| cat | 9.52 | 9.56 | 9.56 |
+| cow | 25.29 | 25.05 | 27.24 |
+| goblet | 28.18 | 19.90 | 21.27 |
+| harvest | 33.38 | 30.54 | 32.08 |
+| pot1 | 12.19 | 12.19 | 9.50 |
+| pot2 | 14.58 | 16.42 | 16.58 |
+| reading | 29.31 | 19.46 | 21.70 |
+
+The ball failure was frame equalization. The exported ball occupies about 5 percent of the frame, and the full-frame bright percentile still varied by about 2.7 times after intensity normalization. Equalizing those frames treated shading as lamp power. Skipping equalization for provided light directions fixed the ball and improved the dataset mean. Bear moved from 6.70 to 10.37 degrees, and pot2 from 14.58 to 16.42 degrees. Those two regressions are real. Equalizing every calibrated set again recovered the bear, but the dataset mean rose to 16.48 degrees and the ball stayed fixed only because its 98th-percentile ratio fell below the equalization threshold. The shipped rule keeps the lower dataset mean.
+
+Real defect photographs were scored on the CSEM washer set from [CSEM-MISD](https://doi.org/10.5281/zenodo.5513768). The license is CC BY-NC-ND 4.0, so the images were used locally and not committed. Each test sample was reconstructed from eight lights at the middle elevation. Detected shape-defect boxes were compared with the hand-labeled masks. Mean recall was 10.2 percent of labeled defect pixels. Mean precision of the covered box pixels was high on the samples that produced a box, but six of 18 samples produced no overlapping detection. Hold-out residuals ranged from 0.27 to 0.50, and every sample was flagged as glossy. PSAD and the gear and screw sets were not scored: PSAD is about 100 GB, and the other CSEM archives are several gigabytes of similarly specular metal.
+
+No learned photometric-stereo model is included. CNN-PS is MIT-licensed, but it is a TensorFlow 1 network and is not practical inside the offline Android view. The classical solver already reaches about 3 degrees on the DiLiGenT ball.
 
 Automatic light estimation was measured and is not offered as an app control. After the best rotation, estimated directions missed the calibrated directions by about 20 degrees mean on the statuette. On a synthetic plate the mean miss was about 83 degrees, and normal error rose from under 0.1 degree with known lights to about 8.6 degrees.
 
@@ -105,7 +130,7 @@ Automatic light estimation was measured and is not offered as an app control. Af
 
 The Android app bundles the same web instrument and adds a Camera2 capture screen. It locks exposure, focus, and white balance when the camera accepts those controls, and it uses the accelerometer to refuse a capture while the phone is moving. Inspections are stored on the device. PDF reports can be shared through the Android share sheet.
 
-Build a signed release APK with `scripts/build-apk.sh`. The signing key is created outside the repository and is not committed. The script writes `RakeGauge-2.0.0-release.apk`.
+Build a signed release APK with `scripts/build-apk.sh`. The signing key is created outside the repository and is not committed. The script writes `RakeGauge-3.0.0-release.apk`.
 
 ## Limits
 
@@ -117,6 +142,8 @@ Build a signed release APK with `scripts/build-apk.sh`. The signing key is creat
 - Deep, narrow grooves can be shadowed in most frames. Measured depth is then a lower bound.
 - Printed marks are reported as texture when they change albedo without matching relief. They are not graded as shape defects.
 - This is an inspection aid, not a traceable metrology instrument.
+- The laser scan of the statuette is not registered tightly enough to quote a scan normal error.
+- On 18 CSEM washer test samples, eight mid-elevation lights, detected boxes covered 10.2 percent of labeled defect pixels on average. Twelve samples had at least one overlapping detection. Every sample raised the gloss warning, and hold-out residuals were 0.27 to 0.50. The synthetic plates are not evidence that real glossy metal will be found.
 
 ## Ideas taken from other work
 

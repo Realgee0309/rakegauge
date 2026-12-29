@@ -1,4 +1,4 @@
-import { laplacianVariance, mean } from "./image";
+import { laplacianVariance } from "./image";
 import { lightDiversityDeg } from "./lights";
 import type { CaptureWarning, GrayImage, LightEstimate } from "./types";
 
@@ -34,15 +34,15 @@ export function assessCapture(
 
   for (let i = 0; i < images.length; i++) {
     const blur = laplacianVariance(images[i]);
-    const brightness = mean(images[i].data);
-    if (blur < 0.00002) {
+    const brightness = brightLevel(images[i].data);
+    if (blur < 0.00002 && brightness > 0.08) {
       warnings.push({
         code: "blur",
         level: "warn",
         message: `Frame ${i + 1} looks soft. Brace the camera and use a short exposure.`,
       });
     }
-    if (brightness < 0.04) {
+    if (brightness < 0.06) {
       warnings.push({
         code: "dark",
         level: "warn",
@@ -101,4 +101,15 @@ export function assessCapture(
   }
 
   return warnings;
+}
+
+/** Bright level of the lit subject. A black surround must not count as underexposure. */
+function brightLevel(data: Float32Array): number {
+  const sample: number[] = [];
+  const step = Math.max(1, Math.floor(data.length / 3000));
+  for (let i = 0; i < data.length; i += step) sample.push(data[i]);
+  sample.sort((a, b) => a - b);
+  // A small part on a dark bench leaves most pixels dark. The 98th percentile
+  // tracks the lit subject instead of the surround.
+  return sample[Math.floor(sample.length * 0.98)] ?? 0;
 }

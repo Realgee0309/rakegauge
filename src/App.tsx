@@ -12,6 +12,8 @@ import {
   type Tolerances,
   type Vec3,
 } from "./pipeline/types";
+import { grayFromRgba, scoreFrame, type LiveQuality } from "./pipeline/live";
+import { rgbToGray } from "./pipeline/image";
 import { decodeToLinear } from "./ui/decode";
 import { paintMap, type MapMode } from "./ui/paint";
 import { buildReportPdf, canvasJpeg, downloadBlob } from "./ui/pdf";
@@ -53,6 +55,8 @@ interface NativeBridge {
   motion?: () => number;
   share?: (filename: string, base64: string, mime: string) => void;
   cameraLocked?: () => boolean;
+  setGhost?: (base64: string) => void;
+  clearGhost?: () => void;
 }
 
 const HOURS = [12, 1.5, 3, 4.5, 6, 7.5, 9, 10.5];
@@ -131,7 +135,7 @@ export default function App() {
           flipRelief: nextFlip,
           tolerances,
           scale,
-          maxSide: 280,
+          maxSide: 400,
         },
       );
       setResult(inspected);
@@ -268,7 +272,7 @@ export default function App() {
                       sphere: next[i].sphere,
                       tolerances,
                       scale,
-                      maxSide: 280,
+                      maxSide: 400,
                     });
                     await saveInspection(next[i].name, inspected);
                     next[i] = {
@@ -377,14 +381,49 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
   const [live, setLive] = useState(false);
   const [message, setMessage] = useState("Camera is off. Prop the phone so it cannot move.");
   const [motion, setMotion] = useState(0);
+  const [quality, setQuality] = useState<LiveQuality | null>(null);
+  const [override, setOverride] = useState(false);
   const hour = HOURS[props.frames.length] ?? 12;
   const bridge = nativeBridge();
+  const firstFrameId = props.frames[0]?.id ?? "";
+  const referenceGray = useMemo(
+    () => (props.frames[0] ? rgbToGray(props.frames[0].image) : null),
+    [firstFrameId, props.frames],
+  );
 
   useEffect(() => {
     if (!bridge?.motion) return;
     const id = window.setInterval(() => setMotion(bridge.motion?.() ?? 0), 250);
     return () => window.clearInterval(id);
   }, [bridge]);
+
+  useEffect(() => {
+    if (!bridge?.setGhost) return;
+    const preview = props.frames[0]?.preview;
+    if (!preview) {
+      bridge.clearGhost?.();
+      return;
+    }
+    const comma = preview.indexOf(",");
+    if (comma >= 0) bridge.setGhost(preview.slice(comma + 1));
+  }, [bridge, props.frames]);
+
+  useEffect(() => {
+    if (!live || bridge?.requestCapture) return;
+    const id = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || !video.videoWidth) return;
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0);
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      setQuality(scoreFrame(grayFromRgba(pixels.data, canvas.width, canvas.height), referenceGray));
+    }, 400);
+    return () => window.clearInterval(id);
+  }, [live, bridge, referenceGray]);
 
   async function start() {
     if (bridge?.requestCapture) {
@@ -424,10 +463,17 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
       }
       const blob = await (await fetch(`data:image/jpeg;base64,${encoded}`)).blob();
       const image = await decodeToLinear(blob);
+      const scored = scoreFrame(rgbToGray(image), referenceGray);
+      setQuality(scored);
+      if (!scored.ready && !override) {
+        setMessage(`${scored.notes.join(" ")} Retake, or allow this frame.`);
+        return;
+      }
       props.setFrames([
         ...props.frames,
         { id: `cap-${Date.now()}`, image, preview: `data:image/jpeg;base64,${encoded}`, hour },
       ]);
+      setOverride(false);
       return;
     }
     const video = videoRef.current;
@@ -441,10 +487,18 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
     if (!blob) return;
     const image = await decodeToLinear(blob);
+    const scored = scoreFrame(rgbToGray(image), referenceGray);
+    setQuality(scored);
+    if (!scored.ready && !override) {
+      setMessage(`${scored.notes.join(" ")} Retake, or allow this frame.`);
+      return;
+    }
     props.setFrames([
       ...props.frames,
       { id: `cap-${Date.now()}`, image, preview: canvas.toDataURL("image/jpeg", 0.7), hour },
     ]);
+    setOverride(false);
+    setMessage(`Frame ${props.frames.length + 1} kept. Move the lamp to the next clock position.`);
   }
 
   const unsteady = motion > 0.35;
@@ -477,15 +531,33 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
               Capture {clockLabel(hour)}
             </button>
             <button className="btn secondary" onClick={() => props.setFrames(props.frames.slice(0, -1))} disabled={!props.frames.length}>Retake last</button>
+            <button className="btn secondary" onClick={() => setOverride(true)} disabled={override}>Allow a weak frame</button>
           </div>
           <p className="muted">{message}</p>
           {bridge?.motion && <p className={`meter ${unsteady ? "bad" : ""}`}>Steadiness {motion.toFixed(2)} {unsteady ? "· hold still" : "· steady enough"}</p>}
+          {quality && (
+            <div className="meters">
+              <p className={`meter ${quality.brightness < 0.08 ? "bad" : ""}`}>Light {quality.brightness.toFixed(2)}</p>
+              <p className={`meter ${quality.sharpness < 0.00002 ? "bad" : ""}`}>Sharpness {quality.sharpness.toExponential(1)}</p>
+              <p className={`meter ${quality.clipped > 0.04 ? "bad" : ""}`}>Clipped {(quality.clipped * 100).toFixed(1)}%</p>
+              <p className={`meter ${quality.drift != null && quality.drift > 0.045 ? "bad" : ""}`}>
+                Drift {quality.drift == null ? "first frame" : quality.drift.toFixed(3)}
+              </p>
+            </div>
+          )}
         </div>
         <div>
           <h2>Lamp position</h2>
           <Clock hour={hour} done={props.frames.length} />
+          <ol className="clock-list">
+            {HOURS.map((item, index) => (
+              <li key={item} className={index < props.frames.length ? "done" : index === props.frames.length ? "next" : ""}>
+                {clockLabel(item)} {index < props.frames.length ? "kept" : index === props.frames.length ? "next" : ""}
+              </li>
+            ))}
+          </ol>
           <p className="mono">{props.frames.length} of 8 frames</p>
-          <p className="muted">The faint overlay is the first frame. If the part drifts, stop and start again.</p>
+          <p className="muted">Keep the phone and the part still. Move only the lamp. A weak frame is refused unless you allow it.</p>
           <button className="btn" disabled={props.frames.length < 4} onClick={props.onReady}>Reconstruct</button>
         </div>
       </div>
@@ -628,6 +700,7 @@ function InspectView(props: {
   const [light, setLight] = useState<[number, number, number]>([0.4, -0.3, 0.86]);
   const [scaleMm, setScaleMm] = useState("10");
   const [scalePx, setScalePx] = useState("100");
+  const [profileEnds, setProfileEnds] = useState<{ x: number; y: number }[]>([]);
 
   const result = props.result;
   useEffect(() => {
@@ -638,17 +711,35 @@ function InspectView(props: {
   useEffect(() => {
     if (!result || !canvasRef.current) return;
     paintMap(canvasRef.current, result.maps, mode, result.defects, light, selected, result.holdoutMap);
-  }, [result, mode, light, selected]);
+    const ctx = canvasRef.current.getContext("2d");
+    if (!ctx || profileEnds.length === 0) return;
+    ctx.strokeStyle = "#e0b15a";
+    ctx.fillStyle = "#e0b15a";
+    ctx.lineWidth = 1.5;
+    for (const point of profileEnds) {
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (profileEnds.length === 2) {
+      ctx.beginPath();
+      ctx.moveTo(profileEnds[0].x, profileEnds[0].y);
+      ctx.lineTo(profileEnds[1].x, profileEnds[1].y);
+      ctx.stroke();
+    }
+  }, [result, mode, light, selected, profileEnds]);
 
   const profile = useMemo(() => {
-    if (!result || !selected) return [];
+    if (!result) return [];
+    if (profileEnds.length === 2) return sampleProfile(result.maps.residual, result.maps.width, result.maps.height, profileEnds[0], profileEnds[1]);
+    if (!selected) return [];
     const defect = result.defects.find((d) => d.id === selected);
     if (!defect) return [];
     const y = Math.max(0, Math.min(result.maps.height - 1, Math.round(defect.cy)));
     const values: number[] = [];
     for (let x = 0; x < result.maps.width; x++) values.push(result.maps.residual[y * result.maps.width + x]);
     return values;
-  }, [result, selected]);
+  }, [result, selected, profileEnds]);
 
   if (!result) {
     return <div className="empty">No inspection yet. Open a sample, capture a set, or upload photos.</div>;
@@ -708,7 +799,7 @@ function InspectView(props: {
       <div className="results">
         <div>
           <div className="maps" role="tablist">
-            {(["photo", "albedo", "normals", "height", "curvature", "residual", "defects", "relight", "holdout"] as MapMode[]).map((item) => (
+            {(["photo", "albedo", "normals", "height", "curvature", "residual", "defects", "relight", "holdout", "confidence"] as MapMode[]).map((item) => (
               <button key={item} aria-pressed={mode === item} onClick={() => setMode(item)}>{item}</button>
             ))}
           </div>
@@ -724,13 +815,27 @@ function InspectView(props: {
                 const n = Math.hypot(x, y, z);
                 setLight([x / n, y / n, z / n]);
               }}
+              onClick={(e) => {
+                if (!result) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const x = ((e.clientX - rect.left) / rect.width) * result.maps.width;
+                const y = ((e.clientY - rect.top) / rect.height) * result.maps.height;
+                setProfileEnds((prev) => (prev.length >= 2 ? [{ x, y }] : [...prev, { x, y }]));
+              }}
             />
           </div>
           {mode === "relight" && <p className="muted">Drag across the map to move the inspection light.</p>}
           {mode === "holdout" && <p className="muted">Brighter pixels are places where the recovered normals predict the photos poorly. This is a fit check, not a depth map.</p>}
+          {mode === "confidence" && <p className="muted">Darker pixels kept fewer light readings after shadow and glare rejection. Treat those normals as weaker.</p>}
           <h2>Cross-section</h2>
           <Profile values={profile} />
-          <p className="muted">Residual height along the selected defect row. Depth is {props.scale ? "scaled" : "relative"}.</p>
+          <p className="muted">
+            {profileEnds.length === 2
+              ? "Residual height along the line between the two clicks."
+              : "Click two points on the map to draw a profile. Until then, the line follows the selected defect row."}
+            {" "}Depth is {props.scale ? "scaled" : "relative"}.
+          </p>
+          <button className="btn secondary" onClick={() => setProfileEnds([])}>Clear profile</button>
         </div>
         <div className="stack">
           <div>
@@ -757,7 +862,22 @@ function InspectView(props: {
           <div>
             <h2>Roughness</h2>
             <p className="mono">Sa {result.roughness.sa.toFixed(3)} · Sq {result.roughness.sq.toFixed(3)} · {result.roughness.unit}</p>
+            <p className="mono">Defect area {defectAreaPercent(result).toFixed(2)}% of the map</p>
             <p className="muted">Light mode: {result.lightMode}. Alignment includes rotation.</p>
+            <LightPlot lights={result.lights.map((light) => light.direction)} />
+            <table>
+              <thead><tr><th>Frame</th><th>Shift</th><th>Turn</th><th>Score</th></tr></thead>
+              <tbody>
+                {result.alignment.map((row) => (
+                  <tr key={row.index}>
+                    <td className="mono">{row.index + 1}</td>
+                    <td className="mono">{Math.hypot(row.dx, row.dy).toFixed(2)} px</td>
+                    <td className="mono">{(row.angleDeg ?? 0).toFixed(2)} deg</td>
+                    <td className="mono">{row.score.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
           <div>
             <h2>Capture notes</h2>
@@ -785,6 +905,13 @@ function InspectView(props: {
           <div className="row">
             <button className="btn" onClick={() => void exportPdf()}>Export PDF</button>
             <button className="btn secondary" onClick={exportHtml}>Export HTML</button>
+            <button className="btn secondary" onClick={() => {
+              const canvas = canvasRef.current;
+              if (!canvas) return;
+              canvas.toBlob((blob) => {
+                if (blob) downloadBlob(`${props.partName.replace(/\s+/g, "-")}-${mode}.png`, blob);
+              }, "image/png");
+            }}>Save map</button>
             <button className="btn secondary" onClick={props.onFlip}>{props.flip ? "Relief flipped" : "Flip relief"}</button>
             <button className="btn secondary" onClick={props.onKeepReference}>Use as reference</button>
             <button className="btn secondary" onClick={props.onKeepEarlier}>Keep as earlier</button>
@@ -960,7 +1087,9 @@ function Method() {
       <h1>Method and limits</h1>
       <p className="lede">RakeGauge uses photometric stereo. The camera stays fixed. The light moves. Brightness under several directions gives a surface normal and an albedo at each pixel.</p>
       <p>Phone JPEGs are converted from sRGB to linear light before the solve. Frames are aligned for rotation and translation. Dark shadow readings and glare are dropped, and a second residual pass removes moderate highlights when enough lights remain.</p>
-      <p>On the openly licensed Queau statuette set, a near-lamp reconstruction at 280 px had a photometric hold-out residual of 0.070. After similarity alignment to the laser scan, the median nearest-point distance was 4.4 scan units and the mean normal error was 32.7 degrees. Those figures are measured on one real object. They are not a general accuracy claim. Scan units are the units stored in the ground-truth file.</p>
+      <p>The earlier 32.7 degree statuette figure was not a usable accuracy measurement. The laser scan is not registered to the camera, the comparison used a guessed working distance, and the scan normals were unsigned. Against the published near-light solver on the same photographs, the current near-lamp reconstruction differs by 25.1 degrees mean. That is a comparison with another reconstruction, not with the scan.</p>
+      <p>On eight intensity-normalized DiLiGenT views, mean normal error is 16.0 degrees, against 16.7 degrees for a plain least-squares baseline on the same lights. The ball falls from 44.7 degrees to 3.0 degrees once calibrated frames are no longer equalized. These figures describe those sets. They are not a general accuracy claim.</p>
+      <p>On 18 real washer photographs, detected boxes covered about 10 percent of the labeled defect pixels. Every one of those samples was flagged as glossy. A clean synthetic plate is not evidence that polished metal will be read correctly.</p>
       <p>Automatic light estimation was measured and not offered as a control. On the same statuette, estimated directions missed the calibrated directions by about 20 degrees after the best rotation. On a synthetic plate the miss was larger, and the recovered normals were worse than with known lights.</p>
       <p>Glossy paint, polished metal, glass, and mirrors break the matte-surface assumption. Depth is relative unless a scale is entered. The hold-out residual checks whether the normals predict the photos. It is not a depth tolerance.</p>
       <p>A matte or shiny sphere can estimate each light direction. Without a sphere, the clock position is used. Near-lamp mode uses estimated camera and lamp distances when the lamp is close to the part.</p>
@@ -978,6 +1107,41 @@ function Clock({ hour, done }: { hour: number; done: number }) {
         return <i key={h} className={i < done || h === hour ? "on" : ""} style={{ left: x, top: y }} />;
       })}
     </div>
+  );
+}
+
+function defectAreaPercent(result: InspectionResult): number {
+  const area = result.defects.filter((d) => d.kind !== "texture").reduce((sum, d) => sum + d.areaPx, 0);
+  return (100 * area) / Math.max(1, result.maps.width * result.maps.height);
+}
+
+function sampleProfile(
+  residual: Float32Array,
+  width: number,
+  height: number,
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+): number[] {
+  const steps = Math.max(2, Math.round(Math.hypot(b.x - a.x, b.y - a.y)));
+  const values: number[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = Math.max(0, Math.min(width - 1, Math.round(a.x + (b.x - a.x) * t)));
+    const y = Math.max(0, Math.min(height - 1, Math.round(a.y + (b.y - a.y) * t)));
+    values.push(residual[y * width + x]);
+  }
+  return values;
+}
+
+function LightPlot({ lights }: { lights: Vec3[] }) {
+  return (
+    <svg className="light-plot" viewBox="0 0 120 120" role="img" aria-label="Light directions">
+      <circle cx="60" cy="60" r="46" fill="none" stroke="#4c5358" />
+      <circle cx="60" cy="60" r="2" fill="#d0ae6a" />
+      {lights.map((light, index) => (
+        <circle key={index} cx={60 + light[0] * 42} cy={60 + light[1] * 42} r="3.5" fill="#eceae4" />
+      ))}
+    </svg>
   );
 }
 
