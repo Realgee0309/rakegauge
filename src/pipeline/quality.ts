@@ -5,7 +5,7 @@ import type { CaptureWarning, GrayImage, LightEstimate } from "./types";
 export function assessCapture(
   images: GrayImage[],
   lights: LightEstimate[],
-  alignment: { index: number; dx: number; dy: number; score: number }[],
+  alignment: { index: number; dx: number; dy: number; angleDeg?: number; score: number }[],
   specularFraction: number,
 ): CaptureWarning[] {
   const warnings: CaptureWarning[] = [];
@@ -62,17 +62,18 @@ export function assessCapture(
 
   for (const a of alignment) {
     const mag = Math.hypot(a.dx, a.dy);
-    if (mag > 8) {
+    const angle = Math.abs(a.angleDeg ?? 0);
+    if (mag > 8 || angle > 3) {
       warnings.push({
         code: "motion",
         level: "bad",
-        message: `Frame ${a.index + 1} shifted by ${mag.toFixed(1)} px. The camera or the part moved. Alignment corrected a translation only.`,
+        message: `Frame ${a.index + 1} moved by ${mag.toFixed(1)} px and ${angle.toFixed(1)} deg. Alignment corrected rotation and translation, but a large move still hurts the normals.`,
       });
-    } else if (mag > 1.5) {
+    } else if (mag > 1.5 || angle > 0.4) {
       warnings.push({
         code: "motion",
         level: "info",
-        message: `Frame ${a.index + 1} was shifted by ${mag.toFixed(1)} px and aligned to the first frame.`,
+        message: `Frame ${a.index + 1} was aligned by ${mag.toFixed(1)} px and ${angle.toFixed(1)} deg.`,
       });
     }
   }

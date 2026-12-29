@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { compareToReference, type CompareResult } from "./pipeline/compare";
 import { inspectSet } from "./pipeline/inspect";
 import { clockLight, type SphereMark } from "./pipeline/lights";
+import type { NearLampSetup } from "./pipeline/near";
 import { trackDefects, type TrackedDefect } from "./pipeline/track";
 import {
   DEFAULT_TOLERANCES,
@@ -13,9 +14,11 @@ import {
 } from "./pipeline/types";
 import { decodeToLinear } from "./ui/decode";
 import { paintMap, type MapMode } from "./ui/paint";
+import { buildReportPdf, canvasJpeg, downloadBlob } from "./ui/pdf";
 import { buildReportHtml, downloadText } from "./ui/report";
+import { deleteInspection, listInspections, loadInspection, saveInspection, type SavedInspection } from "./ui/store";
 
-type Page = "bench" | "capture" | "upload" | "inspect" | "compare" | "track" | "method";
+type Page = "bench" | "capture" | "upload" | "inspect" | "history" | "batch" | "compare" | "track" | "method";
 
 interface Frame {
   id: string;
@@ -34,6 +37,24 @@ interface SampleManifest {
   sphere?: SphereMark;
 }
 
+interface BatchJob {
+  id: string;
+  name: string;
+  frames: Frame[];
+  sphere: SphereMark | null;
+  status: "queued" | "done" | "failed";
+  grade?: string;
+  defects?: number;
+  error?: string;
+}
+
+interface NativeBridge {
+  requestCapture?: () => void;
+  motion?: () => number;
+  share?: (filename: string, base64: string, mime: string) => void;
+  cameraLocked?: () => boolean;
+}
+
 const HOURS = [12, 1.5, 3, 4.5, 6, 7.5, 9, 10.5];
 const SAMPLE_IDS = [
   "anodized-plate",
@@ -44,6 +65,10 @@ const SAMPLE_IDS = [
   "sphere-plate",
   "glossy-plate",
 ];
+
+function nativeBridge(): NativeBridge | null {
+  return (window as unknown as { RakeGaugeNative?: NativeBridge }).RakeGaugeNative ?? null;
+}
 
 export default function App() {
   const [page, setPage] = useState<Page>("bench");
@@ -56,36 +81,53 @@ export default function App() {
   const [scale, setScale] = useState<ScaleCalibration | null>(null);
   const [sphere, setSphere] = useState<SphereMark | null>(null);
   const [flip, setFlip] = useState(false);
+  const [nearLamp, setNearLamp] = useState<NearLampSetup | null>(null);
   const [samples, setSamples] = useState<SampleManifest[]>([]);
-  const [history, setHistory] = useState<{ name: string; grade: string; count: number; at: string }[]>([]);
+  const [history, setHistory] = useState<SavedInspection[]>([]);
   const [reference, setReference] = useState<InspectionResult | null>(null);
   const [earlier, setEarlier] = useState<InspectionResult | null>(null);
+  const [batch, setBatch] = useState<BatchJob[]>([]);
 
   useEffect(() => {
     Promise.all(
       SAMPLE_IDS.map(async (id) => {
-        const res = await fetch(`/samples/${id}/manifest.json`);
+        const res = await fetch(`./samples/${id}/manifest.json`);
         if (!res.ok) throw new Error(`Sample ${id} is missing.`);
         return (await res.json()) as SampleManifest;
       }),
     )
       .then(setSamples)
       .catch((err: unknown) => setError(err instanceof Error ? err.message : "Could not load samples."));
-    const saved = localStorage.getItem("rakegauge-history");
-    if (saved) setHistory(JSON.parse(saved) as typeof history);
+    void refreshHistory();
   }, []);
 
-  async function runInspection(nextFrames = frames, nextSphere = sphere, nextFlip = flip, nextName = partName) {
+  async function refreshHistory() {
+    try {
+      setHistory(await listInspections());
+    } catch {
+      setHistory([]);
+    }
+  }
+
+  async function runInspection(
+    nextFrames = frames,
+    nextSphere = sphere,
+    nextFlip = flip,
+    nextName = partName,
+    nextNear = nearLamp,
+  ) {
     setBusy("Reconstructing normals, height, and defects.");
     setError(null);
     try {
       await wait(20);
-      const lights = nextSphere ? undefined : nextFrames.map((f) => clockLight(f.hour, 50));
+      const lights = nextSphere || nextNear ? undefined : nextFrames.map((f) => clockLight(f.hour, 50));
       const inspected = inspectSet(
         nextFrames.map((f) => f.image),
         {
           lights,
+          clockHours: nextFrames.map((f) => f.hour),
           sphere: nextSphere,
+          nearLamp: nextSphere ? null : nextNear,
           flipRelief: nextFlip,
           tolerances,
           scale,
@@ -93,18 +135,16 @@ export default function App() {
         },
       );
       setResult(inspected);
+      setFrames(nextFrames);
+      setSphere(nextSphere);
+      setPartName(nextName);
       setPage("inspect");
-      const entry = {
-        name: nextName,
-        grade: inspected.grade,
-        count: inspected.defects.filter((d) => d.kind !== "texture").length,
-        at: new Date().toLocaleString(),
-      };
-      const nextHistory = [entry, ...history].slice(0, 12);
-      setHistory(nextHistory);
-      localStorage.setItem("rakegauge-history", JSON.stringify(nextHistory));
+      await saveInspection(nextName, inspected);
+      await refreshHistory();
+      return inspected;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Inspection failed.");
+      return null;
     } finally {
       setBusy(null);
     }
@@ -114,33 +154,30 @@ export default function App() {
     setBusy(`Loading ${id}.`);
     setError(null);
     try {
-      const manifest = samples.find((s) => s.id === id) ?? ((await fetch(`/samples/${id}/manifest.json`).then((r) => r.json())) as SampleManifest);
-      const loaded: Frame[] = [];
-      for (let i = 0; i < manifest.files.length; i++) {
-        const image = await decodeToLinear(`/samples/${id}/${manifest.files[i]}`);
-        loaded.push({
-          id: `${id}-${i}`,
-          image,
-          preview: previewFromLinear(image),
-          hour: HOURS[i] ?? 12,
-        });
-      }
-      setFrames(loaded);
-      setPartName(manifest.title);
-      setSphere(manifest.sphere ?? null);
-      setFlip(false);
-      await runInspection(loaded, manifest.sphere ?? null, false, manifest.title);
+      const manifest = samples.find((s) => s.id === id) ?? ((await fetch(`./samples/${id}/manifest.json`).then((r) => r.json())) as SampleManifest);
+      const loaded = await framesFromManifest(manifest);
+      setBusy(null);
+      await runInspection(loaded, manifest.sphere ?? null, false, manifest.title, null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not open the sample.");
       setBusy(null);
     }
   }
 
+  async function openSaved(id: string) {
+    const saved = await loadInspection(id);
+    if (!saved) return;
+    setPartName(saved.name);
+    setResult(saved.result);
+    setPage("inspect");
+  }
+
   return (
     <div className="app">
       <header className="top">
         <div className="brand">
-          RakeGauge <span>surface inspection</span>
+          RakeGauge
+          <span>Fixed camera. Moving lamp. Surface inspection.</span>
         </div>
         <div className="top-meta">{result ? `${partName} · ${result.grade}` : "no inspection loaded"}</div>
       </header>
@@ -152,6 +189,8 @@ export default function App() {
               ["capture", "Capture"],
               ["upload", "Upload"],
               ["inspect", "Inspection"],
+              ["history", "History"],
+              ["batch", "Batch"],
               ["compare", "Reference"],
               ["track", "Before / after"],
               ["method", "Method"],
@@ -166,27 +205,17 @@ export default function App() {
           {error && <div className="error" role="alert">{error}</div>}
           {busy && <div className="loading" role="status">{busy}</div>}
           {page === "bench" && (
-            <Bench
-              samples={samples}
-              history={history}
-              onSample={loadSample}
-              onCapture={() => setPage("capture")}
-              onUpload={() => setPage("upload")}
-            />
+            <Bench samples={samples} history={history} onSample={loadSample} onCapture={() => setPage("capture")} onUpload={() => setPage("upload")} />
           )}
-          {page === "capture" && (
-            <Capture
-              frames={frames}
-              setFrames={setFrames}
-              onReady={() => runInspection()}
-            />
-          )}
+          {page === "capture" && <Capture frames={frames} setFrames={setFrames} onReady={() => runInspection()} />}
           {page === "upload" && (
             <Upload
               frames={frames}
               setFrames={setFrames}
               sphere={sphere}
               setSphere={setSphere}
+              nearLamp={nearLamp}
+              setNearLamp={setNearLamp}
               onReady={() => runInspection()}
             />
           )}
@@ -210,6 +239,54 @@ export default function App() {
               onKeepEarlier={() => result && setEarlier(result)}
             />
           )}
+          {page === "history" && (
+            <HistoryView
+              history={history}
+              onOpen={openSaved}
+              onDelete={async (id) => {
+                await deleteInspection(id);
+                await refreshHistory();
+              }}
+            />
+          )}
+          {page === "batch" && (
+            <BatchView
+              samples={samples}
+              jobs={batch}
+              setJobs={setBatch}
+              currentFrames={frames}
+              currentName={partName}
+              sphere={sphere}
+              onRun={async () => {
+                setBusy("Running the batch.");
+                setError(null);
+                const next = [...batch];
+                for (let i = 0; i < next.length; i++) {
+                  try {
+                    const inspected = inspectSet(next[i].frames.map((f) => f.image), {
+                      lights: next[i].sphere ? undefined : next[i].frames.map((f) => clockLight(f.hour, 50)),
+                      sphere: next[i].sphere,
+                      tolerances,
+                      scale,
+                      maxSide: 280,
+                    });
+                    await saveInspection(next[i].name, inspected);
+                    next[i] = {
+                      ...next[i],
+                      status: "done",
+                      grade: inspected.grade,
+                      defects: inspected.defects.filter((d) => d.kind !== "texture").length,
+                    };
+                  } catch (err) {
+                    next[i] = { ...next[i], status: "failed", error: err instanceof Error ? err.message : "Failed" };
+                  }
+                  setBatch([...next]);
+                }
+                await refreshHistory();
+                setBusy(null);
+              }}
+            />
+          )}
           {page === "compare" && <CompareView current={result} reference={reference} />}
           {page === "track" && <TrackView current={result} earlier={earlier} />}
           {page === "method" && <Method />}
@@ -219,9 +296,23 @@ export default function App() {
   );
 }
 
+async function framesFromManifest(manifest: SampleManifest): Promise<Frame[]> {
+  const loaded: Frame[] = [];
+  for (let i = 0; i < manifest.files.length; i++) {
+    const image = await decodeToLinear(`./samples/${manifest.id}/${manifest.files[i]}`);
+    loaded.push({
+      id: `${manifest.id}-${i}`,
+      image,
+      preview: previewFromLinear(image),
+      hour: HOURS[i] ?? 12,
+    });
+  }
+  return loaded;
+}
+
 function Bench(props: {
   samples: SampleManifest[];
-  history: { name: string; grade: string; count: number; at: string }[];
+  history: SavedInspection[];
   onSample: (id: string) => void;
   onCapture: () => void;
   onUpload: () => void;
@@ -229,11 +320,10 @@ function Bench(props: {
   return (
     <div className="stack">
       <div>
-        <h1>Inspect a surface from raking light</h1>
+        <h1>Read the surface under raking light</h1>
         <p className="lede">
-          Brace the camera. Move a separate lamp around the part and take one photo per direction.
-          RakeGauge aligns the frames, recovers normals, albedo, height, and curvature, then measures
-          scratches, pits, and dents against your tolerances.
+          Brace the camera. Move a separate lamp and take one photo per direction. The maps sit on a
+          neutral gray surround so brightness and relief can be judged without a tinted background.
         </p>
       </div>
       <div className="row">
@@ -260,19 +350,19 @@ function Bench(props: {
         </div>
       )}
       <hr className="rule" />
-      <h2>Recent inspections</h2>
+      <h2>Saved on this device</h2>
       {props.history.length === 0 ? (
         <div className="empty">No inspection has been saved on this device yet.</div>
       ) : (
         <table>
           <thead><tr><th>Part</th><th>Grade</th><th>Defects</th><th>When</th></tr></thead>
           <tbody>
-            {props.history.map((row) => (
-              <tr key={row.at + row.name}>
+            {props.history.slice(0, 8).map((row) => (
+              <tr key={row.id}>
                 <td>{row.name}</td>
                 <td className={`grade-${row.grade}`}>{row.grade}</td>
-                <td className="mono">{row.count}</td>
-                <td className="mono">{row.at}</td>
+                <td className="mono">{row.defectCount}</td>
+                <td className="mono">{new Date(row.createdAt).toLocaleString()}</td>
               </tr>
             ))}
           </tbody>
@@ -286,9 +376,22 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
   const videoRef = useRef<HTMLVideoElement>(null);
   const [live, setLive] = useState(false);
   const [message, setMessage] = useState("Camera is off. Prop the phone so it cannot move.");
+  const [motion, setMotion] = useState(0);
   const hour = HOURS[props.frames.length] ?? 12;
+  const bridge = nativeBridge();
+
+  useEffect(() => {
+    if (!bridge?.motion) return;
+    const id = window.setInterval(() => setMotion(bridge.motion?.() ?? 0), 250);
+    return () => window.clearInterval(id);
+  }, [bridge]);
 
   async function start() {
+    if (bridge?.requestCapture) {
+      setLive(true);
+      setMessage(bridge.cameraLocked?.() ? "Native camera is locked for exposure, focus, and white balance." : "Native camera is ready.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } },
@@ -306,6 +409,27 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
   }
 
   async function shoot() {
+    if (bridge?.motion && (bridge.motion() ?? 0) > 0.35) {
+      setMessage("The phone is moving. Wait until the steadiness meter settles.");
+      return;
+    }
+    if (bridge?.requestCapture) {
+      const encoded = await new Promise<string>((resolve) => {
+        (window as unknown as { __rakegaugeFrame?: (value: string) => void }).__rakegaugeFrame = resolve;
+        bridge.requestCapture?.();
+      });
+      if (!encoded) {
+        setMessage("The native camera did not return a frame.");
+        return;
+      }
+      const blob = await (await fetch(`data:image/jpeg;base64,${encoded}`)).blob();
+      const image = await decodeToLinear(blob);
+      props.setFrames([
+        ...props.frames,
+        { id: `cap-${Date.now()}`, image, preview: `data:image/jpeg;base64,${encoded}`, hour },
+      ]);
+      return;
+    }
     const video = videoRef.current;
     if (!video || !video.videoWidth) return;
     const canvas = document.createElement("canvas");
@@ -323,6 +447,8 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
     ]);
   }
 
+  const unsteady = motion > 0.35;
+
   return (
     <div className="stack">
       <h1>Guided capture</h1>
@@ -334,8 +460,12 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
       <div className="results">
         <div>
           <div className="viewport">
-            <video ref={videoRef} playsInline muted />
-            {props.frames[0] && (
+            {bridge?.requestCapture && props.frames.at(-1) ? (
+              <img src={props.frames.at(-1)?.preview} alt="Last captured frame" />
+            ) : (
+              <video ref={videoRef} playsInline muted />
+            )}
+            {props.frames[0] && !bridge?.requestCapture && (
               <div className="ghost">
                 <img src={props.frames[0].preview} alt="First frame, used as an alignment guide" />
               </div>
@@ -343,10 +473,13 @@ function Capture(props: { frames: Frame[]; setFrames: (frames: Frame[]) => void;
           </div>
           <div className="capture-bar">
             {!live && <button className="btn" onClick={start}>Open camera</button>}
-            <button className="btn" onClick={shoot} disabled={!live || props.frames.length >= 8}>Capture {clockLabel(hour)}</button>
+            <button className="btn" onClick={() => void shoot()} disabled={!live || props.frames.length >= 8 || unsteady}>
+              Capture {clockLabel(hour)}
+            </button>
             <button className="btn secondary" onClick={() => props.setFrames(props.frames.slice(0, -1))} disabled={!props.frames.length}>Retake last</button>
           </div>
           <p className="muted">{message}</p>
+          {bridge?.motion && <p className={`meter ${unsteady ? "bad" : ""}`}>Steadiness {motion.toFixed(2)} {unsteady ? "· hold still" : "· steady enough"}</p>}
         </div>
         <div>
           <h2>Lamp position</h2>
@@ -365,9 +498,14 @@ function Upload(props: {
   setFrames: (frames: Frame[]) => void;
   sphere: SphereMark | null;
   setSphere: (sphere: SphereMark | null) => void;
+  nearLamp: NearLampSetup | null;
+  setNearLamp: (setup: NearLampSetup | null) => void;
   onReady: () => void;
 }) {
   const [marking, setMarking] = useState(false);
+  const [cameraMm, setCameraMm] = useState("280");
+  const [lampMm, setLampMm] = useState("220");
+  const [mmPerPx, setMmPerPx] = useState("0.12");
 
   async function onFiles(files: FileList | null) {
     if (!files) return;
@@ -444,6 +582,27 @@ function Upload(props: {
           {props.sphere && <p className="mono">Sphere {props.sphere.cx.toFixed(0)}, {props.sphere.cy.toFixed(0)}, r {props.sphere.radius.toFixed(0)}</p>}
         </div>
       )}
+      <div>
+        <h2>Near lamp</h2>
+        <p className="muted">Use this when the lamp is close to the part. Distances are operator estimates. Depth stays relative unless a scale is also set.</p>
+        <div className="row">
+          <div className="field"><label>Camera to part, mm</label><input value={cameraMm} onChange={(e) => setCameraMm(e.target.value)} /></div>
+          <div className="field"><label>Lamp to part, mm</label><input value={lampMm} onChange={(e) => setLampMm(e.target.value)} /></div>
+          <div className="field"><label>Approx. mm per pixel</label><input value={mmPerPx} onChange={(e) => setMmPerPx(e.target.value)} /></div>
+        </div>
+        <div className="row">
+          <button className="btn secondary" onClick={() => {
+            const cameraDistanceMm = Number(cameraMm);
+            const lampDistanceMm = Number(lampMm);
+            const mmPerPixel = Number(mmPerPx);
+            if (cameraDistanceMm > 20 && lampDistanceMm > 20 && mmPerPixel > 0) {
+              props.setNearLamp({ cameraDistanceMm, lampDistanceMm, slantDeg: 50, mmPerPixel });
+            }
+          }}>Use near-lamp model</button>
+          <button className="btn secondary" onClick={() => props.setNearLamp(null)}>Use directional clock lights</button>
+        </div>
+        <p className="mono">{props.nearLamp ? `Near lamp on · camera ${props.nearLamp.cameraDistanceMm} mm · lamp ${props.nearLamp.lampDistanceMm} mm` : "Directional clock lights"}</p>
+      </div>
       <button className="btn" disabled={props.frames.length < 4} onClick={props.onReady}>Reconstruct</button>
     </div>
   );
@@ -478,7 +637,7 @@ function InspectView(props: {
   }, [result]);
   useEffect(() => {
     if (!result || !canvasRef.current) return;
-    paintMap(canvasRef.current, result.maps, mode, result.defects, light, selected);
+    paintMap(canvasRef.current, result.maps, mode, result.defects, light, selected, result.holdoutMap);
   }, [result, mode, light, selected]);
 
   const profile = useMemo(() => {
@@ -495,7 +654,7 @@ function InspectView(props: {
     return <div className="empty">No inspection yet. Open a sample, capture a set, or upload photos.</div>;
   }
 
-  function exportReport() {
+  function exportHtml() {
     const canvas = canvasRef.current;
     if (!canvas || !result) return;
     const html = buildReportHtml({
@@ -508,12 +667,38 @@ function InspectView(props: {
     downloadText(`${props.partName.replace(/\s+/g, "-")}-report.html`, html, "text/html");
   }
 
+  async function exportPdf() {
+    const canvas = canvasRef.current;
+    if (!canvas || !result) return;
+    paintMap(canvas, result.maps, "defects", result.defects, light, selected, result.holdoutMap);
+    const jpeg = await canvasJpeg(canvas);
+    const pdf = buildReportPdf({
+      partName: props.partName,
+      result,
+      tolerances: props.tolerances,
+      scale: props.scale,
+      jpeg: jpeg.bytes,
+      imageWidth: jpeg.width,
+      imageHeight: jpeg.height,
+    });
+    const filename = `${props.partName.replace(/\s+/g, "-")}-report.pdf`;
+    const bridge = nativeBridge();
+    if (bridge?.share) {
+      const buf = new Uint8Array(await pdf.arrayBuffer());
+      let binary = "";
+      for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
+      bridge.share(filename, btoa(binary), "application/pdf");
+      return;
+    }
+    downloadBlob(filename, pdf);
+  }
+
   return (
     <div className="stack">
-      <div className="row" style={{ justifyContent: "space-between" }}>
+      <div className="inspect-head">
         <div>
           <h1>{props.partName}</h1>
-          <p className={`grade-${result.grade}`}>Grade {result.grade}. {result.defects.filter((d) => d.kind !== "texture").length} shape defects.</p>
+          <p className={`grade-${result.grade}`}>Grade {result.grade}. {result.defects.filter((d) => d.kind !== "texture").length} shape defects. Hold-out residual {result.holdoutMae.toFixed(3)}.</p>
         </div>
         <div className="field">
           <label htmlFor="part">Part name</label>
@@ -523,7 +708,7 @@ function InspectView(props: {
       <div className="results">
         <div>
           <div className="maps" role="tablist">
-            {(["photo", "albedo", "normals", "height", "curvature", "residual", "defects", "relight"] as MapMode[]).map((item) => (
+            {(["photo", "albedo", "normals", "height", "curvature", "residual", "defects", "relight", "holdout"] as MapMode[]).map((item) => (
               <button key={item} aria-pressed={mode === item} onClick={() => setMode(item)}>{item}</button>
             ))}
           </div>
@@ -542,6 +727,7 @@ function InspectView(props: {
             />
           </div>
           {mode === "relight" && <p className="muted">Drag across the map to move the inspection light.</p>}
+          {mode === "holdout" && <p className="muted">Brighter pixels are places where the recovered normals predict the photos poorly. This is a fit check, not a depth map.</p>}
           <h2>Cross-section</h2>
           <Profile values={profile} />
           <p className="muted">Residual height along the selected defect row. Depth is {props.scale ? "scaled" : "relative"}.</p>
@@ -571,10 +757,12 @@ function InspectView(props: {
           <div>
             <h2>Roughness</h2>
             <p className="mono">Sa {result.roughness.sa.toFixed(3)} · Sq {result.roughness.sq.toFixed(3)} · {result.roughness.unit}</p>
+            <p className="muted">Light mode: {result.lightMode}. Alignment includes rotation.</p>
           </div>
           <div>
             <h2>Capture notes</h2>
             {result.warnings.map((w) => <p key={w.code + w.message} className={`notice ${w.level}`}>{w.message}</p>)}
+            {result.notes.map((note) => <p key={note} className="muted">{note}</p>)}
           </div>
           <div>
             <h2>Scale</h2>
@@ -595,7 +783,8 @@ function InspectView(props: {
             <ToleranceFields tolerances={props.tolerances} onChange={props.setTolerances} />
           </div>
           <div className="row">
-            <button className="btn" onClick={exportReport}>Export report</button>
+            <button className="btn" onClick={() => void exportPdf()}>Export PDF</button>
+            <button className="btn secondary" onClick={exportHtml}>Export HTML</button>
             <button className="btn secondary" onClick={props.onFlip}>{props.flip ? "Relief flipped" : "Flip relief"}</button>
             <button className="btn secondary" onClick={props.onKeepReference}>Use as reference</button>
             <button className="btn secondary" onClick={props.onKeepEarlier}>Keep as earlier</button>
@@ -606,6 +795,108 @@ function InspectView(props: {
   );
 }
 
+function HistoryView(props: { history: SavedInspection[]; onOpen: (id: string) => void; onDelete: (id: string) => void }) {
+  if (props.history.length === 0) return <div className="empty">No saved inspection is on this device.</div>;
+  return (
+    <div className="stack">
+      <h1>Inspection history</h1>
+      <p className="lede">Inspections stay on this device. Opening one restores the maps and the defect list.</p>
+      <div className="history-list">
+        {props.history.map((row) => (
+          <article key={row.id} className="history-row">
+            <div>
+              <strong>{row.name}</strong>
+              <p className="mono">
+                <span className={`grade-${row.grade}`}>{row.grade}</span>
+                {" · "}{row.defectCount} defects · hold-out {row.holdoutMae.toFixed(3)}
+              </p>
+              <p className="muted mono">{new Date(row.createdAt).toLocaleString()}</p>
+            </div>
+            <div className="row">
+              <button className="btn secondary" onClick={() => props.onOpen(row.id)}>Open</button>
+              <button className="btn secondary" onClick={() => props.onDelete(row.id)}>Delete</button>
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function BatchView(props: {
+  samples: SampleManifest[];
+  jobs: BatchJob[];
+  setJobs: (jobs: BatchJob[]) => void;
+  currentFrames: Frame[];
+  currentName: string;
+  sphere: SphereMark | null;
+  onRun: () => void;
+}) {
+  const [picked, setPicked] = useState<string[]>([]);
+  return (
+    <div className="stack">
+      <h1>Batch inspection</h1>
+      <p className="lede">Queue several sets and run the same pipeline on each. Results are saved to history.</p>
+      <div className="sample-list">
+        {props.samples.map((sample) => (
+          <label key={sample.id}>
+            <span>
+              <input
+                type="checkbox"
+                checked={picked.includes(sample.id)}
+                onChange={(e) => setPicked(e.target.checked ? [...picked, sample.id] : picked.filter((id) => id !== sample.id))}
+              />{" "}
+              {sample.title}
+            </span>
+            <small>{sample.license}</small>
+          </label>
+        ))}
+      </div>
+      <div className="row">
+        <button className="btn secondary" onClick={() => void addSamples()}>Add selected samples</button>
+        <button className="btn secondary" disabled={props.currentFrames.length < 4} onClick={() => {
+          props.setJobs([
+            ...props.jobs,
+            { id: `cur-${Date.now()}`, name: props.currentName, frames: props.currentFrames, sphere: props.sphere, status: "queued" },
+          ]);
+        }}>Add current frames</button>
+        <button className="btn" disabled={props.jobs.length === 0} onClick={props.onRun}>Run batch</button>
+      </div>
+      {props.jobs.length === 0 ? <div className="empty">The batch is empty.</div> : (
+        <table>
+          <thead><tr><th>Part</th><th>Status</th><th>Grade</th><th>Defects</th></tr></thead>
+          <tbody>
+            {props.jobs.map((job) => (
+              <tr key={job.id}>
+                <td>{job.name}</td>
+                <td>{job.status}{job.error ? ` · ${job.error}` : ""}</td>
+                <td className={job.grade ? `grade-${job.grade}` : ""}>{job.grade ?? "—"}</td>
+                <td className="mono">{job.defects ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+
+  async function addSamples() {
+    const jobs = [...props.jobs];
+    for (const id of picked) {
+      const manifest = props.samples.find((s) => s.id === id);
+      if (!manifest) continue;
+      jobs.push({
+        id: `${id}-${Date.now()}`,
+        name: manifest.title,
+        frames: await framesFromManifest(manifest),
+        sphere: manifest.sphere ?? null,
+        status: "queued",
+      });
+    }
+    props.setJobs(jobs);
+  }
+}
+
 function CompareView({ current, reference }: { current: InspectionResult | null; reference: InspectionResult | null }) {
   const [compared, setCompared] = useState<CompareResult | null>(null);
   if (!current || !reference) {
@@ -614,7 +905,7 @@ function CompareView({ current, reference }: { current: InspectionResult | null;
   return (
     <div className="stack">
       <h1>Reference comparison</h1>
-      <p className="lede">The candidate residual is aligned to the reference. Marks that exist on both parts are treated as shared, not as new damage.</p>
+      <p className="lede">The candidate residual is aligned to the reference with rotation and translation. Marks that exist on both parts are treated as shared, not as new damage.</p>
       <button className="btn" onClick={() => setCompared(compareToReference(reference.maps, current.maps, current.defects))}>Compare current part</button>
       {compared && (
         <>
@@ -668,10 +959,11 @@ function Method() {
     <div className="stack">
       <h1>Method and limits</h1>
       <p className="lede">RakeGauge uses photometric stereo. The camera stays fixed. The light moves. Brightness under several directions gives a surface normal and an albedo at each pixel.</p>
-      <p>Phone JPEGs are converted from sRGB to linear light before the solve. Dark shadow readings and clipped glare are dropped when enough other lights remain. Height is integrated from the normals. Depth is relative unless you enter a scale.</p>
-      <p>Glossy paint, polished metal, glass, and mirrors break the matte-surface assumption. The capture notes report glare, blur, clipping, and camera shift.</p>
-      <p>A matte or shiny sphere in the frame can estimate each light direction. Without a sphere, the clock position you assign is used. Those directions are approximate.</p>
-      <p>Nearby industrial systems from Tomomi Research and Rongcheer use controlled lighting rigs. NACK3D uses phone capture to build game textures. This instrument is for inspection: measurement, tolerances, reference comparison, and a report.</p>
+      <p>Phone JPEGs are converted from sRGB to linear light before the solve. Frames are aligned for rotation and translation. Dark shadow readings and glare are dropped, and a second residual pass removes moderate highlights when enough lights remain.</p>
+      <p>On the openly licensed Queau statuette set, a near-lamp reconstruction at 280 px had a photometric hold-out residual of 0.070. After similarity alignment to the laser scan, the median nearest-point distance was 4.4 scan units and the mean normal error was 32.7 degrees. Those figures are measured on one real object. They are not a general accuracy claim. Scan units are the units stored in the ground-truth file.</p>
+      <p>Automatic light estimation was measured and not offered as a control. On the same statuette, estimated directions missed the calibrated directions by about 20 degrees after the best rotation. On a synthetic plate the miss was larger, and the recovered normals were worse than with known lights.</p>
+      <p>Glossy paint, polished metal, glass, and mirrors break the matte-surface assumption. Depth is relative unless a scale is entered. The hold-out residual checks whether the normals predict the photos. It is not a depth tolerance.</p>
+      <p>A matte or shiny sphere can estimate each light direction. Without a sphere, the clock position is used. Near-lamp mode uses estimated camera and lamp distances when the lamp is close to the part.</p>
     </div>
   );
 }
@@ -698,12 +990,12 @@ function Profile({ values }: { values: number[] }) {
     if (!ctx) return;
     canvas.width = 480;
     canvas.height = 92;
-    ctx.fillStyle = "#f3efe6";
+    ctx.fillStyle = "#262a2d";
     ctx.fillRect(0, 0, 480, 92);
     if (!values.length) return;
     const min = Math.min(...values);
     const max = Math.max(...values);
-    ctx.strokeStyle = "#7a3e28";
+    ctx.strokeStyle = "#d0ae6a";
     ctx.beginPath();
     values.forEach((v, i) => {
       const x = (i / (values.length - 1)) * 480;

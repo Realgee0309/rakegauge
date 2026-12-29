@@ -1,10 +1,18 @@
 import { fft2d, nextPow2 } from "./fft";
 import type { GrayImage } from "./types";
-import { shiftGray } from "./image";
+import { shiftGray, warpGray } from "./image";
 
 export interface Shift {
   dx: number;
   dy: number;
+  score: number;
+}
+
+export interface Rigid {
+  dx: number;
+  dy: number;
+  /** Correction angle in degrees. See warpRgb. */
+  angleDeg: number;
   score: number;
 }
 
@@ -100,4 +108,36 @@ function peakOffset(l: number, c: number, r: number): number {
 export function alignToReference(reference: GrayImage, moving: GrayImage): { image: GrayImage; shift: Shift } {
   const shift = estimateShift(reference, moving);
   return { image: shiftGray(moving, shift.dx, shift.dy), shift };
+}
+
+/**
+ * Rotation-aware alignment. A small angle search is enough for a braced camera:
+ * phone drift is usually a few degrees, not a free similarity transform.
+ * Scale is left unchanged because photometric stereo assumes a fixed viewpoint.
+ */
+export function estimateRigid(reference: GrayImage, moving: GrayImage): Rigid {
+  const coarse = searchAngle(reference, moving, -8, 8, 1);
+  const fine = searchAngle(reference, moving, coarse.angleDeg - 1, coarse.angleDeg + 1, 0.25);
+  const translationOnly = estimateShift(reference, moving);
+  if (translationOnly.score > fine.score + 0.002 && Math.abs(fine.angleDeg) < 0.4) {
+    return { dx: translationOnly.dx, dy: translationOnly.dy, angleDeg: 0, score: translationOnly.score };
+  }
+  return fine;
+}
+
+export function alignRigid(reference: GrayImage, moving: GrayImage): { image: GrayImage; rigid: Rigid } {
+  const rigid = estimateRigid(reference, moving);
+  return { image: warpGray(moving, rigid.dx, rigid.dy, rigid.angleDeg), rigid };
+}
+
+function searchAngle(reference: GrayImage, moving: GrayImage, from: number, to: number, step: number): Rigid {
+  let best: Rigid = { dx: 0, dy: 0, angleDeg: 0, score: -Infinity };
+  for (let angle = from; angle <= to + 1e-6; angle += step) {
+    const rotated = warpGray(moving, 0, 0, angle);
+    const shift = estimateShift(reference, rotated);
+    if (shift.score > best.score) {
+      best = { dx: shift.dx, dy: shift.dy, angleDeg: angle, score: shift.score };
+    }
+  }
+  return best;
 }

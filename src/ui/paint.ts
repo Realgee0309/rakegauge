@@ -1,7 +1,7 @@
 import { linearToSrgb } from "../pipeline/image";
 import type { Defect, InspectionMaps } from "../pipeline/types";
 
-export type MapMode = "photo" | "albedo" | "normals" | "height" | "curvature" | "residual" | "defects" | "relight";
+export type MapMode = "photo" | "albedo" | "normals" | "height" | "curvature" | "residual" | "defects" | "relight" | "holdout";
 
 export function paintMap(
   canvas: HTMLCanvasElement,
@@ -10,6 +10,7 @@ export function paintMap(
   defects: Defect[],
   light: [number, number, number],
   selectedId: string | null,
+  holdout?: Float32Array,
 ): void {
   const { width, height } = maps;
   canvas.width = width;
@@ -49,6 +50,11 @@ export function paintMap(
     } else if (mode === "defects") {
       const v = linearToSrgb(maps.preview[i]);
       r = Math.round(v * 0.72); g = Math.round(v * 0.72); b = Math.round(v * 0.7);
+    } else if (mode === "holdout") {
+      const t = clamp01((holdout?.[i] ?? 0) / 0.18);
+      r = Math.round(40 + t * 190);
+      g = Math.round(46 + (1 - t) * 40);
+      b = Math.round(48 + (1 - t) * 30);
     } else {
       const ndotl = Math.max(0, maps.nx[i] * light[0] + maps.ny[i] * light[1] + maps.nz[i] * light[2]);
       const shade = Math.min(1, maps.albedo[i] * (0.08 + 0.92 * ndotl));
@@ -64,7 +70,7 @@ export function paintMap(
   ctx.putImageData(image, 0, 0);
   if (mode === "defects" || mode === "relight") {
     for (const d of defects) {
-      ctx.strokeStyle = d.kind === "texture" ? "#5e594f" : d.id === selectedId ? "#7a3e28" : d.grade === "fail" ? "#7a2e28" : "#2c4a34";
+      ctx.strokeStyle = d.kind === "texture" ? "#c5c1b7" : d.id === selectedId ? "#e0b15a" : d.grade === "fail" ? "#e08a7c" : "#b7d0b4";
       ctx.lineWidth = d.id === selectedId ? 2 : 1;
       const pad = 3;
       ctx.strokeRect(d.minX - pad, d.minY - pad, d.maxX - d.minX + pad * 2, d.maxY - d.minY + pad * 2);

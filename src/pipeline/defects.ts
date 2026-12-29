@@ -30,7 +30,11 @@ export function detectDefects(input: DetectInput): Defect[] {
     depth[i] = Math.max(0, -residual[i]);
     absCurv[i] = Math.abs(curvature[i]);
   }
-  const depthHi = robustThreshold(depth, 0.92, 0.28);
+  const noise = residualMad(residual);
+  // Real sensor noise lifts the residual floor. A defect still has to clear
+  // both the old relative-depth gate and several robust deviations of that noise.
+  const depthFloor = Math.max(0.32, noise * 5.5);
+  const depthHi = robustThreshold(depth, 0.93, Math.max(0.28, noise * 4.2));
   const depthLo = depthHi * 0.45;
   const curvHi = robustThreshold(absCurv, 0.94, 0.02);
 
@@ -53,7 +57,7 @@ export function detectDefects(input: DetectInput): Defect[] {
   let id = 1;
   for (const c of components) {
     const stats = measure(c, depth, residual, width);
-    if (stats.area < 8 || stats.depth < 0.32) continue;
+    if (stats.area < 8 || stats.depth < depthFloor) continue;
     const kind = classify(stats);
     const defect = gradeDefect(
       {
@@ -109,6 +113,16 @@ export function detectDefects(input: DetectInput): Defect[] {
 
   defects.sort((a, b) => b.depthRel * b.areaPx - a.depthRel * a.areaPx);
   return defects;
+}
+
+function residualMad(residual: Float32Array): number {
+  const sample: number[] = [];
+  const step = Math.max(1, Math.floor(residual.length / 5000));
+  for (let i = 0; i < residual.length; i += step) sample.push(residual[i]);
+  sample.sort((a, b) => a - b);
+  const median = sample[Math.floor(sample.length / 2)] ?? 0;
+  const dev = sample.map((v) => Math.abs(v - median)).sort((a, b) => a - b);
+  return dev[Math.floor(dev.length / 2)] ?? 0;
 }
 
 function robustThreshold(data: Float32Array, pct: number, floor: number): number {

@@ -39,14 +39,19 @@ A matte white ball, or a shiny ball, can be marked in the frame. The ball is use
 
 ## What the instrument computes
 
-- Alignment of small translations between frames
-- sRGB linearization, then robust photometric stereo with shadow and glare rejection
-- Normal, albedo, height, curvature, and local residual maps
+- Alignment of small rotations and translations between frames
+- sRGB linearization, then robust photometric stereo with shadow, glare, and moderate-highlight rejection
+- Frame brightness equalization when one lamp shot is clearly brighter
+- Normal, albedo, height, curvature, local residual, and hold-out residual maps
 - Defect segmentation and measurement of length, half-depth width, and relative depth
+- A noise floor estimated from the residual, so speckles are less likely to become defects
 - Pass or fail against editable tolerances
 - Optional scale calibration from a known length
+- Optional near-lamp reconstruction when camera and lamp distances are entered
 - An interactive relightable view
-- An exportable HTML inspection report
+- Saved inspection history on the device
+- Batch inspection of several sets
+- HTML and PDF inspection reports
 - Comparison against a reference part
 - Before and after defect tracking
 
@@ -73,16 +78,42 @@ All built-in sets are physically rendered synthetic captures. They are labeled a
 - Recovered normals on a smooth synthetic plate stay within 4 degrees mean angular error of the ground truth
 - The known scratch, pit, and dent on the defect plate are detected
 - A translated frame is aligned back to the reference
+- A frame rotated by 4 degrees and shifted is aligned back within about 1 degree and 1.4 px
+- Added sensor noise still leaves the labeled defects detectable without a flood of extra marks
 - Matte-sphere light directions are recovered within 12 degrees
 - Reference comparison and before/after tracking report new or worsened damage
 - The built-in anodized-plate sample is processed by the same pipeline and the labeled defects are found
 
+## Real-data check
+
+The pipeline was run on the Queau, Durix, and co. statuette set from [yqueau/near_ps](https://github.com/yqueau/near_ps). The repository is GPL-3.0. The set has eight real LED photographs, a mask, calibrated lamp positions, and a laser scan in `Statuette_GT/ground_truth.ply`. The images were not committed here.
+
+The raw 16-bit frames were ambient-subtracted and treated as linear. The working reconstruction was 280 by 187 px. A working distance of 680 mm gave the lowest photometric hold-out residual among the distances tried. That distance was chosen from the photos, not from the scan. The scan is not pre-registered to the camera.
+
+Measured on that run, near-lamp mode:
+
+- Photometric hold-out residual: 0.070. This is a fit of the recovered normals to the photos, not a depth error.
+- After similarity alignment to the laser scan, nearest-point RMS: 8.36 scan units, 2.7 percent of the scan bounding-box diagonal of 311 scan units.
+- Median nearest-point distance: 4.44 scan units.
+- Mean normal error against PCA normals of the scan: 32.7 degrees. Median: 29.3 degrees. On matches closer than 3 scan units, mean normal error was 35.7 degrees.
+
+These numbers describe one real object at one working resolution. They are not a general accuracy specification. Directional lights aimed at the same estimated object center had a hold-out residual of 0.073.
+
+Automatic light estimation was measured and is not offered as an app control. After the best rotation, estimated directions missed the calibrated directions by about 20 degrees mean on the statuette. On a synthetic plate the mean miss was about 83 degrees, and normal error rose from under 0.1 degree with known lights to about 8.6 degrees.
+
+## Android
+
+The Android app bundles the same web instrument and adds a Camera2 capture screen. It locks exposure, focus, and white balance when the camera accepts those controls, and it uses the accelerometer to refuse a capture while the phone is moving. Inspections are stored on the device. PDF reports can be shared through the Android share sheet.
+
+Build a signed release APK with `scripts/build-apk.sh`. The signing key is created outside the repository and is not committed. The script writes `RakeGauge-2.0.0-release.apk`.
+
 ## Limits
 
 - Glossy paint, polished metal, glass, and mirrors violate the matte-surface assumption. Capture notes report glare, clipping, blur, and camera shift.
-- Alignment corrects translation only. Rotation or a moved part needs a new capture.
+- Alignment corrects rotation and translation. A large move, or a change of viewpoint, still needs a new capture.
 - Clock positions are approximate. A marked sphere is better.
-- Sphere-less light estimation is available in the pipeline, but the guided app uses clock positions or a marked sphere.
+- Automatic light directions were not accurate enough on the measured sets to use as a control.
+- Near-lamp mode depends on distances the operator enters. Those distances are estimates.
 - Deep, narrow grooves can be shadowed in most frames. Measured depth is then a lower bound.
 - Printed marks are reported as texture when they change albedo without matching relief. They are not graded as shape defects.
 - This is an inspection aid, not a traceable metrology instrument.

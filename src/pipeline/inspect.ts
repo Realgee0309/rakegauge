@@ -1,10 +1,19 @@
-import { alignToReference } from "./align";
+import { estimateRigid } from "./align";
 import { detectDefects, overallGrade } from "./defects";
-import { cropRgb, resizeRgb, rgbToGray, shiftRgb } from "./image";
+import { cropRgb, resizeRgb, rgbToGray, warpRgb } from "./image";
 import { detrend, integrateNormals, localResidual, meanCurvature, roughness } from "./integrate";
 import { clockLight, lightFromSphere, lightsFromStack, type SphereMark } from "./lights";
+import {
+  clockLampPositions,
+  depthFromHeight,
+  lightFieldsFromDepth,
+  lightFieldsFromScale,
+  planeDepth,
+  type CalibratedRig,
+  type NearLampSetup,
+} from "./near";
 import { assessCapture } from "./quality";
-import { photometricStereo } from "./stereo";
+import { holdoutResidual, photometricStereo } from "./stereo";
 import type {
   GrayImage,
   InspectionResult,
@@ -27,6 +36,11 @@ export interface InspectOptions {
   roi?: { x: number; y: number; w: number; h: number } | null;
   tolerances?: Tolerances;
   scale?: ScaleCalibration | null;
+  nearLamp?: NearLampSetup | null;
+  calibratedRig?: CalibratedRig | null;
+  /** Working distance used with a calibrated rig, millimetres. */
+  cameraDistanceMm?: number;
+  mask?: Uint8Array | null;
 }
 
 export function inspectSet(images: RgbImage[], options: InspectOptions = {}): InspectionResult {
@@ -34,22 +48,28 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
     throw new Error("At least three images from different light directions are required.");
   }
   const maxSide = options.maxSide ?? 320;
-  const prepared = images.map((img) => downscale(img, maxSide));
+  const equalized = equalizeFrames(images);
+  const didEqualize = equalized.some((img, index) => img.data[0] !== images[index].data[0] || brightnessChanged(img, images[index]));
+  const prepared = equalized.map((img) => downscale(img, maxSide));
   const roi = options.roi ? scaleRoi(options.roi, images[0], prepared[0]) : null;
   const cropped = roi
     ? prepared.map((img) => cropRgb(img, roi.x, roi.y, roi.w, roi.h))
     : prepared;
+  const rig = options.calibratedRig
+    ? scaleRig(options.calibratedRig, images[0], prepared[0], roi)
+    : null;
+  const runOptions = rig ? { ...options, calibratedRig: rig } : options;
 
   const refGray = rgbToGray(cropped[0]);
   const alignedRgb: RgbImage[] = [cropped[0]];
   const alignedGray: GrayImage[] = [refGray];
-  const alignment = [{ index: 0, dx: 0, dy: 0, score: 1 }];
+  const alignment = [{ index: 0, dx: 0, dy: 0, angleDeg: 0, score: 1 }];
   for (let i = 1; i < cropped.length; i++) {
     const gray = rgbToGray(cropped[i]);
-    const { shift } = alignToReference(refGray, gray);
-    alignedRgb.push(shiftRgb(cropped[i], shift.dx, shift.dy));
+    const rigid = estimateRigid(refGray, gray);
+    alignedRgb.push(warpRgb(cropped[i], rigid.dx, rigid.dy, rigid.angleDeg));
     alignedGray.push(rgbToGray(alignedRgb[i]));
-    alignment.push({ index: i, dx: shift.dx, dy: shift.dy, score: shift.score });
+    alignment.push({ index: i, dx: rigid.dx, dy: rigid.dy, angleDeg: rigid.angleDeg, score: rigid.score });
   }
 
   const sphere = options.sphere && roi
@@ -69,7 +89,9 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
       : null;
 
   let lights: LightEstimate[];
+  let lightMode: InspectionResult["lightMode"] = "clock";
   if (sphere) {
+    lightMode = "sphere";
     lights = alignedGray.map((img) => lightFromSphere(img, sphere));
     // The sphere is only a light target. Filling it keeps its height from
     // dominating the plate reconstruction.
@@ -79,8 +101,20 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
     }
   } else if (options.uncalibrated) {
     lights = lightsFromStack(alignedGray);
+    lightMode = "uncalibrated";
+  } else if (rig && rig.positionsMm.length === alignedGray.length) {
+    lights = rig.positionsMm.map(() => ({
+      direction: [0, 0, 1],
+      intensity: 1,
+      source: "near-lamp" as const,
+    }));
+    lightMode = "near-lamp";
+  } else if (options.nearLamp) {
+    lights = alignedGray.map(() => ({ direction: [0, 0, 1], intensity: 1, source: "near-lamp" as const }));
+    lightMode = "near-lamp";
   } else if (options.lights && options.lights.length === alignedGray.length) {
     lights = options.lights.map((direction) => ({ direction, intensity: 1, source: "clock" }));
+    lightMode = "provided";
   } else {
     const hours = options.clockHours ?? alignedGray.map((_, i) => (i * 12) / alignedGray.length);
     lights = hours.map((hour) => ({
@@ -90,17 +124,32 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
     }));
   }
 
-  const stereo = photometricStereo(alignedGray, alignedRgb, lights);
   const { width, height } = alignedGray[0];
+  const hours = options.clockHours ?? alignedGray.map((_, i) => (i * 12) / alignedGray.length);
+  let lightFields = buildLightFields(runOptions, hours, width, height, null);
+  if (lightFields) {
+    lights = meanDirections(lightFields);
+  }
+  let stereo = photometricStereo(alignedGray, alignedRgb, lights, { lightFields: lightFields ?? undefined });
   const flip = options.flipRelief ?? false;
-  const rawHeight = integrateNormals(stereo.nx, stereo.ny, stereo.nz, width, height, flip);
-  const heightMap = detrend(rawHeight, width, height);
+  let rawHeight = integrateNormals(stereo.nx, stereo.ny, stereo.nz, width, height, flip);
+  let heightMap = detrend(rawHeight, width, height);
+  if (lightFields && (options.nearLamp || rig)) {
+    lightFields = buildLightFields(runOptions, hours, width, height, heightMap);
+    if (lightFields) {
+      lights = meanDirections(lightFields);
+      stereo = photometricStereo(alignedGray, alignedRgb, lights, { lightFields });
+      rawHeight = integrateNormals(stereo.nx, stereo.ny, stereo.nz, width, height, flip);
+      heightMap = detrend(rawHeight, width, height);
+    }
+  }
   const sigma = Math.max(4, Math.min(width, height) / 18);
   const residual = localResidual(heightMap, width, height, sigma);
   const curvature = meanCurvature(stereo.nx, stereo.ny, width, height);
   const tolerances = options.tolerances ?? DEFAULT_TOLERANCES;
   const scale = options.scale ?? null;
-  const ignore = sphere ? sphereMask(width, height, sphere) : null;
+  const scaledMask = options.mask ? scaleMask(options.mask, images[0], prepared[0], alignedGray[0], roi) : null;
+  const ignore = mergeIgnore(sphere ? sphereMask(width, height, sphere) : null, scaledMask);
   const defects = detectDefects({
     width,
     height,
@@ -120,11 +169,28 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
       message: "No scale calibration is set. Lengths are in pixels and depth is relative, not millimetres.",
     });
   }
+  const holdout = holdoutResidual(
+    alignedGray,
+    lights,
+    stereo.nx,
+    stereo.ny,
+    stereo.nz,
+    stereo.albedo,
+    lightFields ?? undefined,
+  );
   const notes = [
     "Normals come from robust photometric stereo after sRGB linearization.",
+    ...(didEqualize ? ["Each frame was scaled by its own bright percentile so a lamp that is brighter in one shot does not tilt the normals."] : []),
     "Height is integrated from those normals. Without a measured scale it is relative.",
     "Glossy and mirror surfaces violate the matte-surface assumption.",
+    `Hold-out photometric residual is ${holdout.mae.toFixed(3)}. A lower value means the recovered normals predict the photos more closely. It is not a depth accuracy.`,
   ];
+  if (lightMode === "near-lamp") {
+    notes.push("Near-lamp mode uses lamp positions, not a single direction. Depth is still relative unless a scale was entered.");
+  }
+  if (lightMode === "uncalibrated") {
+    notes.push("Automatic light directions carry a bas-relief ambiguity. Treat them as a check, not as a calibrated measurement.");
+  }
 
   return {
     maps: {
@@ -148,7 +214,104 @@ export function inspectSet(images: RgbImage[], options: InspectOptions = {}): In
     alignment,
     flipRelief: flip,
     notes,
+    holdoutMae: holdout.mae,
+    holdoutMap: holdout.map,
+    lightMode,
   };
+}
+
+function buildLightFields(
+  options: InspectOptions,
+  hours: number[],
+  width: number,
+  height: number,
+  heightMap: Float32Array | null,
+): Vec3[][] | null {
+  if (options.calibratedRig) {
+    const distance = options.cameraDistanceMm ?? medianLampZ(options.calibratedRig.positionsMm);
+    const mmPerPixel = options.scale?.mmPerPixel ?? distance / Math.max(options.calibratedRig.fx, 1);
+    const depth = heightMap
+      ? depthFromHeight(heightMap, distance, mmPerPixel)
+      : planeDepth(width * height, distance);
+    return lightFieldsFromDepth(options.calibratedRig.positionsMm, width, height, depth, options.calibratedRig);
+  }
+  if (options.nearLamp) {
+    const positions = clockLampPositions(hours, options.nearLamp);
+    const depth = heightMap
+      ? depthFromHeight(heightMap, options.nearLamp.cameraDistanceMm, options.nearLamp.mmPerPixel)
+      : planeDepth(width * height, options.nearLamp.cameraDistanceMm);
+    return lightFieldsFromScale(positions, width, height, depth, options.nearLamp.mmPerPixel);
+  }
+  return null;
+}
+
+function medianLampZ(positions: Vec3[]): number {
+  const zs = positions.map((p) => p[2]).sort((a, b) => a - b);
+  return Math.max(50, (zs[Math.floor(zs.length / 2)] ?? 400) + 80);
+}
+
+function meanDirections(fields: Vec3[][]): LightEstimate[] {
+  return fields.map((field) => {
+    let x = 0, y = 0, z = 0;
+    const step = Math.max(1, Math.floor(field.length / 400));
+    let n = 0;
+    for (let i = 0; i < field.length; i += step) {
+      x += field[i][0];
+      y += field[i][1];
+      z += field[i][2];
+      n++;
+    }
+    const len = Math.hypot(x, y, z) || 1;
+    return { direction: [x / len, y / len, z / len], intensity: 1, source: "near-lamp" };
+  });
+}
+
+function scaleRig(
+  rig: CalibratedRig,
+  original: RgbImage,
+  prepared: RgbImage,
+  roi: { x: number; y: number; w: number; h: number } | null,
+): CalibratedRig {
+  const sx = prepared.width / original.width;
+  const sy = prepared.height / original.height;
+  return {
+    positionsMm: rig.positionsMm,
+    fx: rig.fx * sx,
+    fy: rig.fy * sy,
+    cx: rig.cx * sx - (roi?.x ?? 0),
+    cy: rig.cy * sy - (roi?.y ?? 0),
+  };
+}
+
+function scaleMask(
+  mask: Uint8Array,
+  original: RgbImage,
+  prepared: RgbImage,
+  scaled: GrayImage,
+  roi: { x: number; y: number; w: number; h: number } | null,
+): Uint8Array {
+  const out = new Uint8Array(scaled.width * scaled.height);
+  for (let y = 0; y < scaled.height; y++) {
+    for (let x = 0; x < scaled.width; x++) {
+      const px = (roi ? roi.x + x : x) + 0.5;
+      const py = (roi ? roi.y + y : y) + 0.5;
+      const sx = Math.min(original.width - 1, Math.floor((px * original.width) / prepared.width));
+      const sy = Math.min(original.height - 1, Math.floor((py * original.height) / prepared.height));
+      out[y * scaled.width + x] = mask[sy * original.width + sx] ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+function mergeIgnore(sphere: Uint8Array | null, mask: Uint8Array | null): Uint8Array | null {
+  if (!sphere && !mask) return null;
+  const n = (sphere ?? mask)!.length;
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const outside = mask ? mask[i] === 0 : false;
+    out[i] = outside || sphere?.[i] ? 1 : 0;
+  }
+  return out;
 }
 
 function fillDisk(img: RgbImage, sphere: SphereMark): RgbImage {
@@ -196,6 +359,42 @@ function sphereMask(width: number, height: number, sphere: SphereMark): Uint8Arr
     }
   }
   return mask;
+}
+
+function equalizeFrames(images: RgbImage[]): RgbImage[] {
+  const brights = images.map((img) => brightPercentile(img));
+  const hi = Math.max(...brights);
+  const lo = Math.min(...brights);
+  // Leave a evenly lit set alone. Scale only when one lamp shot is clearly brighter.
+  if (lo < 1e-4 || hi / lo < 1.18) {
+    return images.map((img) => ({ width: img.width, height: img.height, data: new Float32Array(img.data) }));
+  }
+  const target = brights.slice().sort((a, b) => a - b)[Math.floor(brights.length / 2)] ?? hi;
+  return images.map((img, index) => {
+    const gain = brights[index] > 1e-4 ? target / brights[index] : 1;
+    const data = new Float32Array(img.data.length);
+    for (let i = 0; i < data.length; i++) data[i] = Math.min(1.4, img.data[i] * gain);
+    return { width: img.width, height: img.height, data };
+  });
+}
+
+function brightnessChanged(a: RgbImage, b: RgbImage): boolean {
+  const n = Math.min(a.data.length, b.data.length);
+  for (let i = 0; i < n; i += 97) {
+    if (Math.abs(a.data[i] - b.data[i]) > 1e-6) return true;
+  }
+  return false;
+}
+
+function brightPercentile(img: RgbImage): number {
+  const sample: number[] = [];
+  const step = Math.max(1, Math.floor((img.width * img.height) / 4000));
+  for (let i = 0; i < img.width * img.height; i += step) {
+    const p = i * 3;
+    sample.push(0.2126 * img.data[p] + 0.7152 * img.data[p + 1] + 0.0722 * img.data[p + 2]);
+  }
+  sample.sort((a, b) => a - b);
+  return sample[Math.floor(sample.length * 0.95)] ?? 0;
 }
 
 function downscale(img: RgbImage, maxSide: number): RgbImage {

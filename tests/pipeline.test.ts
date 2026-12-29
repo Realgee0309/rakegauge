@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { estimateShift } from "../src/pipeline/align";
-import { shiftRgb, rgbToGray } from "../src/pipeline/image";
+import { estimateRigid, estimateShift } from "../src/pipeline/align";
+import { shiftRgb, rgbToGray, warpRgb } from "../src/pipeline/image";
 import { inspectSet, meanAngularError } from "../src/pipeline/inspect";
 import { angularErrorDeg, lightFromSphere } from "../src/pipeline/lights";
 import {
@@ -75,6 +75,28 @@ describe("photometric stereo", () => {
     expect(Math.abs(copyShift.dx + 3.2)).toBeLessThan(0.6);
     expect(Math.abs(copyShift.dy - 2.4)).toBeLessThan(0.6);
     expect(Number.isFinite(shift.dx)).toBe(true);
+  });
+
+  it("recovers a small rotation and translation", () => {
+    const model = makeDefectPlate(160);
+    const rendered = renderLambertian(model, defaultLights(4, 50), { seed: 2 });
+    const moved = warpRgb(shiftRgb(rendered.images[0], 2.5, -1.5), 0, 0, 4);
+    const rigid = estimateRigid(rgbToGray(rendered.images[0]), rgbToGray(moved));
+    expect(Math.abs(rigid.angleDeg + 4)).toBeLessThan(1.1);
+    expect(Math.abs(rigid.dx + 2.5)).toBeLessThan(1.4);
+    expect(Math.abs(rigid.dy - 1.5)).toBeLessThan(1.4);
+  });
+
+  it("still finds the labeled defects when sensor noise is added", () => {
+    const model = makeDefectPlate(160);
+    const lights = defaultLights(8, 50);
+    const rendered = renderLambertian(model, lights, { noise: 0.02, seed: 12 });
+    const result = inspectSet(rendered.images, { lights, maxSide: 160 });
+    const shape = result.defects.filter((d) => d.kind !== "texture");
+    expect(shape.some((d) => d.kind === "scratch")).toBe(true);
+    expect(shape.some((d) => d.kind === "pit" || d.kind === "dent")).toBe(true);
+    expect(shape.length).toBeLessThan(12);
+    expect(result.holdoutMae).toBeGreaterThan(0);
   });
 
   it("estimates matte-sphere light directions within 12 degrees", () => {

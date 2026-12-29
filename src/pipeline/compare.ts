@@ -1,5 +1,5 @@
-import { estimateShift } from "./align";
-import { shiftGray } from "./image";
+import { estimateRigid } from "./align";
+import { warpGray } from "./image";
 import type { Defect, InspectionMaps } from "./types";
 
 export interface CompareResult {
@@ -15,11 +15,12 @@ export interface CompareResult {
 export function compareToReference(reference: InspectionMaps, candidate: InspectionMaps, candidateDefects: Defect[]): CompareResult {
   const refGray = heightAsGray(reference);
   const candGray = heightAsGray(candidate);
-  const shift = estimateShift(refGray, candGray);
-  const aligned = shiftGray(
+  const shift = estimateRigid(refGray, candGray);
+  const aligned = warpGray(
     { width: candidate.width, height: candidate.height, data: candidate.residual },
     shift.dx,
     shift.dy,
+    shift.angleDeg,
   );
   const residual = new Float32Array(reference.residual.length);
   for (let i = 0; i < residual.length; i++) residual[i] = aligned.data[i] - reference.residual[i];
@@ -48,7 +49,7 @@ export function compareToReference(reference: InspectionMaps, candidate: Inspect
     newDefects,
     shared,
     notes: [
-      "Comparison subtracts the reference residual after a translation alignment.",
+      "Comparison subtracts the reference residual after rotation and translation alignment.",
       "Shared tooling marks that appear on both parts are not reported as new damage.",
       "Depth remains relative unless both captures used the same scale.",
     ],

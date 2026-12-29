@@ -16,7 +16,7 @@ export interface RgbImage {
 export interface LightEstimate {
   direction: Vec3;
   intensity: number;
-  source: "clock" | "matte-sphere" | "shiny-sphere" | "uncalibrated";
+  source: "clock" | "matte-sphere" | "shiny-sphere" | "uncalibrated" | "near-lamp";
 }
 
 export type DefectKind = "scratch" | "pit" | "dent" | "texture";
@@ -93,9 +93,13 @@ export interface InspectionResult {
   warnings: CaptureWarning[];
   roughness: Roughness;
   grade: "pass" | "fail" | "review";
-  alignment: { index: number; dx: number; dy: number; score: number }[];
+  alignment: { index: number; dx: number; dy: number; angleDeg: number; score: number }[];
   flipRelief: boolean;
   notes: string[];
+  /** Mean absolute error when each light is predicted from the other lights' reconstruction. */
+  holdoutMae: number;
+  holdoutMap: Float32Array;
+  lightMode: "clock" | "sphere" | "uncalibrated" | "provided" | "near-lamp";
 }
 
 export const DEFAULT_TOLERANCES: Tolerances = {

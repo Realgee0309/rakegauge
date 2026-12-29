@@ -110,6 +110,57 @@ export function shiftGray(img: GrayImage, dx: number, dy: number): GrayImage {
   return { width, height, data };
 }
 
+/**
+ * Rotate and translate so a moving frame lands on the reference.
+ * `angleDeg` is the correction angle. Positive rotates the sampled content
+ * clockwise in image coordinates (x right, y down) around the image center,
+ * then the translation is applied.
+ */
+export function warpRgb(img: RgbImage, dx: number, dy: number, angleDeg: number): RgbImage {
+  if (Math.abs(angleDeg) < 0.02) return shiftRgb(img, dx, dy);
+  const { width, height } = img;
+  const data = new Float32Array(width * height * 3);
+  const rad = (angleDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const cx = (width - 1) / 2;
+  const cy = (height - 1) / 2;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      // Inverse map: destination pixel looks up the source location.
+      const xr = x - dx - cx;
+      const yr = y - dy - cy;
+      const sx = c * xr + s * yr + cx;
+      const sy = -s * xr + c * yr + cy;
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const tx = sx - x0;
+      const ty = sy - y0;
+      const di = (y * width + x) * 3;
+      for (let ch = 0; ch < 3; ch++) data[di + ch] = sampleRgb(img, x0, y0, tx, ty, ch);
+    }
+  }
+  return { width, height, data };
+}
+
+export function warpGray(img: GrayImage, dx: number, dy: number, angleDeg: number): GrayImage {
+  if (Math.abs(angleDeg) < 0.02) return shiftGray(img, dx, dy);
+  const rgb: RgbImage = {
+    width: img.width,
+    height: img.height,
+    data: new Float32Array(img.data.length * 3),
+  };
+  for (let i = 0; i < img.data.length; i++) {
+    rgb.data[i * 3] = img.data[i];
+    rgb.data[i * 3 + 1] = img.data[i];
+    rgb.data[i * 3 + 2] = img.data[i];
+  }
+  const warped = warpRgb(rgb, dx, dy, angleDeg);
+  const data = new Float32Array(img.data.length);
+  for (let i = 0; i < data.length; i++) data[i] = warped.data[i * 3];
+  return { width: img.width, height: img.height, data };
+}
+
 export function shiftRgb(img: RgbImage, dx: number, dy: number): RgbImage {
   const { width, height } = img;
   const data = new Float32Array(width * height * 3);
