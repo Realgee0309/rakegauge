@@ -1,0 +1,11 @@
+{
+  "sets": [
+    "anodized-plate",
+    "golden-housing",
+    "candidate-housing",
+    "before-repair",
+    "after-wear",
+    "sphere-plate",
+    "glossy-plate"
+  ]
+}
